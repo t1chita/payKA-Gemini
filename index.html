@@ -1,0 +1,95 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>payKA — x402 Micropayment Vending Machine for Solana &amp; CoinGecko Intelligence</title>
+  <meta name="description" content="Pay $0.05–$2.00 in Solana USDC per verified CoinGecko crypto intelligence answer via x402 HTTP 402—zero subscriptions, non-custodial, protected by spend caps." />
+
+  <!-- Google Fonts: Inter (body), JetBrains Mono (prices/addresses/headers), Patrick Hand (logo & major headings) -->
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500;700&family=Patrick+Hand&display=swap" rel="stylesheet" />
+
+  <!-- Modular Design System -->
+  <link rel="stylesheet" href="./styles/tokens.css" />
+  <link rel="stylesheet" href="./styles/layout.css" />
+  <link rel="stylesheet" href="./styles/animations.css" />
+
+  <!-- rough-stuff: wired-elements via unpkg ES module (?module rewrites bare & relative imports) -->
+  <script type="module" src="https://unpkg.com/wired-elements?module"></script>
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Persistent Global Header (76px) -->
+    <header class="global-header" role="banner">
+      <div class="header-inner">
+        <!-- Left: Rough.js vending-coin icon + payKA wordmark + stack pill -->
+        <div class="header-brand" id="brand-home-trigger" role="button" tabindex="0" aria-label="payKA Home">
+          <svg id="header-logo-coin" class="logo-coin-svg" width="34" height="34" viewBox="0 0 36 36" aria-hidden="true"></svg>
+          <div class="brand-text-group">
+            <span class="brand-wordmark">payKA</span>
+            <span class="brand-pill mono">x402 · Solana · CoinGecko</span>
+          </div>
+        </div>
+
+        <!-- Center: Wired Tabs Navigation -->
+        <nav class="header-nav" aria-label="Primary Navigation">
+          <wired-tabs id="main-nav-tabs" selected="home">
+            <wired-tab name="home" label="Home"></wired-tab>
+            <wired-tab name="explore" label="Explore Tools"></wired-tab>
+            <wired-tab name="seller-studio" label="Seller Studio"></wired-tab>
+            <wired-tab name="dashboard" label="My Unlocks & Cap"></wired-tab>
+            <wired-tab name="inspector" label="Protocol Inspector"></wired-tab>
+          </wired-tabs>
+        </nav>
+
+        <!-- Right: Spend-Cap Pill + Sound Toggle + Live Worker Status + Wallet Button -->
+        <div class="header-utilities">
+          <button type="button" id="header-cap-pill" class="spend-cap-pill mono" title="Click to manage spend-cap guardrails">
+            Cap: $0.25/call · $2.00 left
+          </button>
+          <wired-button id="sound-toggle-btn" class="util-wired-btn" aria-label="Toggle Vending Machine Sound Effects">
+            🔊 Sound: ON
+          </wired-button>
+          <wired-button id="mode-toggle-btn" class="util-wired-btn mode-wired-btn" aria-label="Check Live CoinGecko Worker Status">
+            ● Live CoinGecko Pro
+          </wired-button>
+          <wired-button id="wallet-btn" class="util-wired-btn wallet-wired-btn" elevation="2" aria-label="Open Demo USDC Wallet">
+            7xKX...9mPq · $2.00 USDC
+          </wired-button>
+        </div>
+      </div>
+    </header>
+
+    <!-- Main View Mount (Centered 1200px container on 1440px canvas) -->
+    <main id="app-view" class="app-main" role="main" aria-live="polite"></main>
+
+    <!-- Persistent Global Footer (56px) -->
+    <footer class="global-footer" role="contentinfo">
+      <wired-divider class="footer-divider"></wired-divider>
+      <div class="footer-inner">
+        <div class="footer-left">
+          <span class="footer-brand">payKA</span> — Pay per answer, not per month · Non-Custodial x402 on Solana
+        </div>
+        <div class="footer-center">
+          Powered by <strong>CoinGecko Analyst API &amp; MCP</strong>
+        </div>
+        <div class="footer-right">
+          <span class="status-dot" aria-hidden="true"></span>
+          <span class="status-text">All Systems Operational</span>
+        </div>
+      </div>
+    </footer>
+  </div>
+
+  <!-- Global Modals Root (<wired-dialog> instances) -->
+  <div id="modal-root" aria-live="assertive"></div>
+
+  <!-- Global Toast Stack -->
+  <div id="toast-root" class="toast-stack" role="status" aria-live="polite"></div>
+
+  <!-- App Bootstrap -->
+  <script type="module" src="./src/main.js"></script>
+</body>
+</html>

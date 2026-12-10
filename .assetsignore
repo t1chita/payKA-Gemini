@@ -1,0 +1,16 @@
+# Exclude server code, secrets, dependencies, and VCS metadata from public Workers Static Assets
+worker/
+.dev.vars
+.dev.vars.example
+.env
+.env.example
+.git/
+.gitignore
+.wrangler/
+node_modules/
+package.json
+package-lock.json
+tsconfig.json
+wrangler.toml
+GEMINI.md
+README.md

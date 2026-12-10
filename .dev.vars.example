@@ -1,0 +1,7 @@
+# Copy this file to .dev.vars for local Cloudflare Worker development (`npx wrangler dev --port 8787`).
+# NEVER commit .dev.vars — it is ignored by .gitignore.
+
+COINGECKO_API_KEY=your_key_here
+SOLANA_RPC_URL=https://api.mainnet-beta.solana.com
+PAYKA_TREASURY_WALLET=7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU
+ALLOW_DEMO_SIGNATURE=true

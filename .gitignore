@@ -1,0 +1,13 @@
+# Secrets & Local Env
+.dev.vars
+.env
+.env.local
+.env.*.local
+
+# Dependencies & Build Artifacts
+node_modules/
+.wrangler/
+dist/
+
+# macOS
+.DS_Store

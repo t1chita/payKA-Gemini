@@ -1,0 +1,20 @@
+name = "payka-api"
+main = "worker/index.ts"
+compatibility_date = "2025-01-15"
+
+[assets]
+directory = "./"
+binding = "ASSETS"
+
+[[kv_namespaces]]
+binding = "PAYKA_TOOLS"
+id = "5e370d25bc2242dcb37883102ac6c377"
+
+[dev]
+port = 8787
+local_protocol = "http"
+
+[vars]
+SOLANA_RPC_URL = "https://api.mainnet-beta.solana.com"
+PAYKA_TREASURY_WALLET = "7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU"
+ALLOW_DEMO_SIGNATURE = "true"

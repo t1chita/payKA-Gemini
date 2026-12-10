@@ -1,0 +1,306 @@
+/**
+ * payKA — Unified Cloudflare Worker (Frontend Static Assets + Live CoinGecko Pro API + KV Plugins + x402 + MCP + Blinks)
+ *
+ * Routes:
+ *  - GET   /health                      -> Worker health, KV binding & CoinGecko Pro tier status
+ *  - GET   /api/v1/plugins              -> Built-in + KV-persisted Seller Studio plugins
+ *  - POST  /api/v1/plugins              -> Persist new custom plugin into PAYKA_TOOLS KV
+ *  - PATCH /api/v1/plugins/:slug        -> Pause/resume KV plugin
+ *  - GET   /api/v1/run/:slug            -> Run any KV custom or built-in plugin behind HTTP 402
+ *  - GET   /api/v1/rug-check            -> Tool 1 ($0.25 USDC, HTTP 402 gated, live CoinGecko Pro)
+ *  - GET   /api/v1/why-moved            -> Tool 2 ($0.10 USDC, HTTP 402 gated, live CoinGecko Pro)
+ *  - GET   /api/v1/swap-guard           -> Tool 3 ($0.05 USDC, HTTP 402 gated, live CoinGecko Pro)
+ *  - GET   /api/v1/new-pool-scout       -> Tool 4 ($0.15 USDC, HTTP 402 gated, live /new_pools)
+ *  - GET   /api/v1/dao-treasury         -> Tool 5 ($0.50 USDC, HTTP 402 gated, live /coins + OHLCV)
+ *  - GET   /api/v1/whale-flow           -> Tool 6 ($0.20 USDC, HTTP 402 gated, live whale /trades)
+ *  - GET/POST /mcp                      -> Live MCP JSON-RPC 2.0 server (dynamically registers KV plugins)
+ *  - GET   /actions.json                -> Solana Actions / Blinks discovery rules
+ *  - GET/POST /api/actions/:slug        -> Dynamic Solana Blinks (built-in & KV plugins)
+ *  - GET   /*                           -> Serves payKA frontend via Workers Static Assets (`env.ASSETS`)
+ */
+
+import {
+  getRugCheckReport,
+  getWhyMovedReport,
+  getSwapGuardReport,
+  getNewPoolScoutReport,
+  getDaoTreasuryAuditReport,
+  getWhaleFlowReport,
+  getCoinGeckoTierLabel,
+  isValidSolanaMint,
+} from './coingecko';
+import {
+  handleListPlugins,
+  handleCreatePlugin,
+  handlePatchPlugin,
+  listCustomPlugins,
+  getPluginBySlug,
+  runCustomPluginReport,
+} from './plugins';
+import {
+  WorkerEnv,
+  CORS_HEADERS,
+  DEFAULT_SELLER_WALLET,
+  jsonResponse,
+  extractPaymentSignature,
+  verifyPaymentSignature,
+  buildPaymentReceiptHeaders,
+} from './solana402';
+import { handleMcpRequest } from './mcp';
+import {
+  handleActionsJson,
+  handleGetAction,
+  handlePostAction,
+} from './actions';
+
+const DEFAULT_BONK_MINT = 'DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263';
+
+export default {
+  async fetch(request: Request, env: WorkerEnv): Promise<Response> {
+    if (request.method === 'OPTIONS') {
+      return new Response(null, { status: 204, headers: CORS_HEADERS });
+    }
+
+    const url = new URL(request.url);
+    const path = url.pathname.replace(/\/+$/, '') || '/';
+    const sellerWallet =
+      url.searchParams.get('seller') || env.PAYKA_TREASURY_WALLET || DEFAULT_SELLER_WALLET;
+
+    try {
+      // 1. Health & Discovery
+      if (path === '/health') {
+        const customPlugins = await listCustomPlugins(env);
+        return jsonResponse({
+          ok: true,
+          service: 'payKA Unified x402 Worker',
+          version: '1.1.0',
+          origin: url.origin,
+          kv_bound: Boolean(env.PAYKA_TOOLS),
+          custom_plugins_count: customPlugins.length,
+          coingecko_tier: getCoinGeckoTierLabel(env),
+          allow_demo_signature: (env.ALLOW_DEMO_SIGNATURE ?? 'true').toLowerCase() !== 'false',
+          non_custodial_split: '95% Seller / 5% payKA',
+          endpoints: [
+            'GET  /api/v1/plugins',
+            'POST /api/v1/plugins',
+            'GET  /api/v1/run/:slug?mint=<SOLANA_MINT>',
+            'GET  /api/v1/rug-check?mint=<SOLANA_MINT> ($0.25 USDC)',
+            'GET  /api/v1/why-moved?mint=<SOLANA_MINT> ($0.10 USDC)',
+            'GET  /api/v1/swap-guard?mint=<SOLANA_MINT>&quotePrice=<USD> ($0.05 USDC)',
+            'GET  /api/v1/new-pool-scout?mint=<SOLANA_MINT> ($0.15 USDC)',
+            'GET  /api/v1/dao-treasury?mint=<SOLANA_MINT> ($0.50 USDC)',
+            'GET  /api/v1/whale-flow?mint=<SOLANA_MINT> ($0.20 USDC)',
+            'POST /mcp (JSON-RPC 2.0 MCP Server + dynamic KV plugins)',
+            'GET  /actions.json & GET/POST /api/actions/:slug (Solana Blinks)',
+          ],
+          timestamp: new Date().toISOString(),
+        });
+      }
+
+      // 2. Persistent KV Plugins CRUD
+      if (path === '/api/v1/plugins') {
+        if (request.method === 'GET') return await handleListPlugins(env);
+        if (request.method === 'POST') return await handleCreatePlugin(request, env);
+      }
+      if (path.startsWith('/api/v1/plugins/') && request.method === 'PATCH') {
+        const slug = decodeURIComponent(path.slice('/api/v1/plugins/'.length));
+        return await handlePatchPlugin(slug, request, env);
+      }
+
+      // 3. Dynamic Solana Actions / Blinks
+      if (path === '/actions.json' && request.method === 'GET') {
+        return handleActionsJson();
+      }
+      if (path.startsWith('/api/actions/')) {
+        const slug = decodeURIComponent(path.slice('/api/actions/'.length));
+        if (request.method === 'GET') return await handleGetAction(slug, request, env);
+        if (request.method === 'POST') return await handlePostAction(slug, request, env);
+      }
+
+      // 4. Live MCP JSON-RPC 2.0 Server (with dynamic KV plugins)
+      if (path === '/mcp') {
+        return await handleMcpRequest(request, env);
+      }
+
+      // 5. Dedicated Built-In Live CoinGecko Pro Endpoints (Tools 1–6)
+      if (path === '/api/v1/rug-check' && request.method === 'GET') {
+        return await handlePaidTool({
+          request,
+          env,
+          priceUsdc: 0.25,
+          sellerWallet,
+          run: (mint) => getRugCheckReport(mint, env),
+        });
+      }
+
+      if (path === '/api/v1/why-moved' && request.method === 'GET') {
+        return await handlePaidTool({
+          request,
+          env,
+          priceUsdc: 0.1,
+          sellerWallet,
+          run: (mint) => getWhyMovedReport(mint, env),
+        });
+      }
+
+      if (path === '/api/v1/swap-guard' && request.method === 'GET') {
+        const quoteParam = url.searchParams.get('quotePrice');
+        const quoteNum = quoteParam !== null && quoteParam !== '' ? Number(quoteParam) : null;
+        return await handlePaidTool({
+          request,
+          env,
+          priceUsdc: 0.05,
+          sellerWallet,
+          run: (mint) => getSwapGuardReport(mint, quoteNum, env),
+        });
+      }
+
+      if (path === '/api/v1/new-pool-scout' && request.method === 'GET') {
+        return await handlePaidTool({
+          request,
+          env,
+          priceUsdc: 0.15,
+          sellerWallet,
+          run: (mint) => getNewPoolScoutReport(mint, env),
+        });
+      }
+
+      if (path === '/api/v1/dao-treasury' && request.method === 'GET') {
+        return await handlePaidTool({
+          request,
+          env,
+          priceUsdc: 0.5,
+          sellerWallet,
+          run: (mint) => getDaoTreasuryAuditReport(mint, env),
+        });
+      }
+
+      if (path === '/api/v1/whale-flow' && request.method === 'GET') {
+        return await handlePaidTool({
+          request,
+          env,
+          priceUsdc: 0.2,
+          sellerWallet,
+          run: (mint) => getWhaleFlowReport(mint, env),
+        });
+      }
+
+      // 6. Dynamic Plugin Runner (`GET /api/v1/run/:slug` & legacy `/api/v1/tools/:slug`)
+      if (
+        (path.startsWith('/api/v1/run/') || path.startsWith('/api/v1/tools/')) &&
+        request.method === 'GET'
+      ) {
+        const prefix = path.startsWith('/api/v1/run/') ? '/api/v1/run/' : '/api/v1/tools/';
+        const slug = decodeURIComponent(path.slice(prefix.length));
+        const plugin = await getPluginBySlug(slug, env);
+
+        if (!plugin) {
+          return jsonResponse(
+            { error: 'plugin_not_found', message: `Plugin "${slug}" was not found in PAYKA_TOOLS KV.` },
+            404
+          );
+        }
+
+        if (plugin.paused) {
+          return jsonResponse(
+            { error: 'plugin_paused', message: `Plugin "${plugin.title}" is currently paused by its builder.` },
+            503
+          );
+        }
+
+        return await handlePaidTool({
+          request,
+          env,
+          priceUsdc: plugin.priceUsdc,
+          sellerWallet: plugin.payoutWallet || sellerWallet,
+          run: (mint) => {
+            if (!plugin.isCustomSellerTool) {
+              if (plugin.id === 'spike-explainer') return getWhyMovedReport(mint, env);
+              if (plugin.id === 'swap-price-guard') return getSwapGuardReport(mint, null, env);
+              if (plugin.id === 'new-pool-scout') return getNewPoolScoutReport(mint, env);
+              if (plugin.id === 'dao-treasury-audit') return getDaoTreasuryAuditReport(mint, env);
+              if (plugin.id === 'whale-flow-snapshot') return getWhaleFlowReport(mint, env);
+              return getRugCheckReport(mint, env);
+            }
+            return runCustomPluginReport(plugin, mint, env);
+          },
+        });
+      }
+
+      // 7. Unknown /api/* routes return crisp JSON 404
+      if (path.startsWith('/api/')) {
+        return jsonResponse({ error: 'not_found', path }, 404);
+      }
+
+      // 8. Unified Frontend Static Assets Fallback (serves index.html, styles/*, src/*)
+      if (env.ASSETS) {
+        return await env.ASSETS.fetch(request);
+      }
+
+      return jsonResponse({ error: 'not_found', path }, 404);
+    } catch (err) {
+      return jsonResponse(
+        {
+          error: 'internal_error',
+          message: err instanceof Error ? err.message : String(err),
+        },
+        500
+      );
+    }
+  },
+};
+
+async function handlePaidTool(params: {
+  request: Request;
+  env: WorkerEnv;
+  priceUsdc: number;
+  sellerWallet: string;
+  run: (mint: string) => Promise<any>;
+}): Promise<Response> {
+  const url = new URL(params.request.url);
+  const mint = (url.searchParams.get('mint') || DEFAULT_BONK_MINT).trim();
+
+  if (!isValidSolanaMint(mint)) {
+    return jsonResponse(
+      {
+        error: 'invalid_mint',
+        message: `Invalid Solana token mint "${mint}". Expected a 32–44 char Base58 public key.`,
+      },
+      400
+    );
+  }
+
+  const sig = extractPaymentSignature(params.request);
+  const verification = await verifyPaymentSignature({
+    signature: sig,
+    amountUsdc: params.priceUsdc,
+    recipient: params.sellerWallet,
+    resource: `${url.pathname}?mint=${mint}`,
+    env: params.env,
+  });
+
+  if (!verification.ok) {
+    return verification.response;
+  }
+
+  try {
+    const report = await params.run(mint);
+    return jsonResponse(
+      {
+        status: '200 OK',
+        payment_receipt: verification.receipt,
+        report,
+      },
+      200,
+      buildPaymentReceiptHeaders(verification.receipt, report.provider)
+    );
+  } catch (err) {
+    return jsonResponse(
+      {
+        error: 'coingecko_upstream_error',
+        message: err instanceof Error ? err.message : String(err),
+      },
+      502
+    );
+  }
+}

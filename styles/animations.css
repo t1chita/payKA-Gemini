@@ -1,0 +1,133 @@
+/* ==========================================================================
+   payKA Animations — Tactile Button Physics, Coin Drop & Status Pulse
+   ========================================================================== */
+
+/* Tactile Press Physics */
+wired-button:hover {
+  transform: translate(-1px, -1px);
+}
+
+wired-button:active {
+  transform: translate(2px, 2px);
+}
+
+.pill-btn:active,
+.spend-cap-pill:active,
+.source-cite-btn:active {
+  transform: translate(1.5px, 1.5px);
+  box-shadow: none;
+}
+
+/* Coin Drop Keyframes into Rough.js Vending Slot */
+@keyframes coinDropIntoSlot {
+  0% {
+    transform: translate(-50%, -16px) scale(1) rotate(0deg);
+    opacity: 1;
+  }
+  38% {
+    transform: translate(-50%, 10px) scale(1.06) rotate(140deg);
+    opacity: 1;
+  }
+  72% {
+    transform: translate(-50%, 34px) scale(0.82) rotate(300deg);
+    opacity: 0.95;
+  }
+  100% {
+    transform: translate(-50%, 46px) scale(0.42) rotate(420deg);
+    opacity: 0;
+  }
+}
+
+@keyframes coinIdleFloat {
+  0%, 100% {
+    transform: translate(-50%, 0px);
+  }
+  50% {
+    transform: translate(-50%, -5px);
+  }
+}
+
+.coin-drop-actor.idle {
+  animation: coinIdleFloat 2.4s ease-in-out infinite;
+}
+
+.coin-drop-actor.dropping {
+  animation: coinDropIntoSlot 560ms cubic-bezier(0.32, 0.04, 0.56, 1) forwards;
+}
+
+/* Operational Green Dot Pulse */
+@keyframes statusPulse {
+  0% {
+    box-shadow: 0 0 0 0 rgba(13, 148, 136, 0.55);
+  }
+  70% {
+    box-shadow: 0 0 0 7px rgba(13, 148, 136, 0);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(13, 148, 136, 0);
+  }
+}
+
+.status-dot {
+  animation: statusPulse 2.2s infinite;
+}
+
+/* Toast Slide-In & Fade-Out */
+@keyframes toastSlideIn {
+  from {
+    opacity: 0;
+    transform: translateX(28px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0) scale(1);
+  }
+}
+
+@keyframes toastSlideOut {
+  from {
+    opacity: 1;
+    transform: translateX(0);
+  }
+  to {
+    opacity: 0;
+    transform: translateX(28px);
+  }
+}
+
+.toast-item {
+  animation: toastSlideIn 210ms cubic-bezier(0.18, 0.89, 0.32, 1.15) forwards;
+}
+
+.toast-item.exiting {
+  animation: toastSlideOut 180ms ease forwards;
+}
+
+/* View Entrance Fade */
+@keyframes viewEnter {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.view-enter {
+  animation: viewEnter 200ms ease-out forwards;
+}
+
+/* Shake for Guardrail / Invalid Mint */
+@keyframes softShake {
+  0%, 100% { transform: translateX(0); }
+  20% { transform: translateX(-5px); }
+  40% { transform: translateX(5px); }
+  60% { transform: translateX(-4px); }
+  80% { transform: translateX(4px); }
+}
+
+.shake-alert {
+  animation: softShake 320ms ease-in-out;
+}

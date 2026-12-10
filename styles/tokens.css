@@ -1,0 +1,215 @@
+/* ==========================================================================
+   payKA Design Tokens — Semantic Palette, Typography, Spacing & Tactile Depth
+   ========================================================================== */
+
+:root {
+  /* Core Canvas & Surfaces */
+  --bg-canvas: #FAF8F5;
+  --bg-surface: #FFFFFF;
+  --bg-subtle: #F3EFE8;
+  --ink-primary: #1A1A1A;
+  --ink-muted: #52525B;
+  --ink-subtle: #71717A;
+  --border-ink: #1A1A1A;
+
+  /* Semantic Palette */
+  --mint-fill: #D8F8E8;
+  --mint-accent: #0D9488;
+  --mint-bright: #14F195;
+
+  --gold-fill: #FFF3B0;
+  --gold-accent: #D97706;
+  --gold-coin: #FFD166;
+
+  --coral-fill: #FFE3E3;
+  --coral-accent: #DC2626;
+
+  /* Typography */
+  --font-body: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+  --font-display: 'Patrick Hand', cursive, sans-serif;
+
+  /* Tactile Offset Shadows */
+  --shadow-tactile: 3px 3px 0px #1A1A1A;
+  --shadow-tactile-sm: 2px 2px 0px #1A1A1A;
+  --shadow-tactile-lg: 5px 5px 0px #1A1A1A;
+
+  /* Layout Dimensions */
+  --container-max: 1200px;
+  --header-height: 76px;
+  --footer-height: 56px;
+
+  /* Spacing Scale */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --space-10: 40px;
+
+  /* Radii */
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-pill: 999px;
+
+  /* Z-Index Layers */
+  --z-header: 100;
+  --z-combo: 150;
+  --z-modal: 900;
+  --z-toast: 1100;
+}
+
+/* Base Reset */
+*, *::before, *::after {
+  box-sizing: border-box;
+}
+
+html, body {
+  margin: 0;
+  padding: 0;
+  background-color: var(--bg-canvas);
+  color: var(--ink-primary);
+  font-family: var(--font-body);
+  font-size: 15px;
+  line-height: 1.55;
+  -webkit-font-smoothing: antialiased;
+  overflow-x: hidden;
+}
+
+/* subtle warm graph-paper dot texture on canvas */
+body {
+  background-image: radial-gradient(rgba(26, 26, 26, 0.06) 1px, transparent 1px);
+  background-size: 22px 22px;
+}
+
+h1, h2, h3, .hand-heading {
+  font-family: var(--font-display);
+  color: var(--ink-primary);
+  letter-spacing: 0.01em;
+  margin-top: 0;
+  line-height: 1.15;
+}
+
+h4, h5, h6 {
+  font-family: var(--font-body);
+  font-weight: 700;
+  margin-top: 0;
+}
+
+p {
+  margin-top: 0;
+}
+
+.mono {
+  font-family: var(--font-mono);
+}
+
+a {
+  color: var(--mint-accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+a:hover {
+  color: var(--ink-primary);
+}
+
+/* Wired Elements Global Overrides */
+wired-card {
+  display: block;
+  background: var(--bg-surface);
+  color: var(--ink-primary);
+  box-shadow: var(--shadow-tactile);
+  border-radius: 4px;
+}
+
+wired-button {
+  font-family: var(--font-body);
+  font-weight: 600;
+  font-size: 13.5px;
+  cursor: pointer;
+  user-select: none;
+  background: var(--bg-surface);
+  color: var(--ink-primary);
+  transition: transform 90ms ease, box-shadow 90ms ease;
+}
+
+wired-button.btn-mint {
+  background: var(--mint-fill);
+  color: var(--ink-primary);
+}
+
+wired-button.btn-gold {
+  background: var(--gold-fill);
+  color: var(--ink-primary);
+}
+
+wired-button.btn-coral {
+  background: var(--coral-fill);
+  color: var(--coral-accent);
+}
+
+wired-button.btn-ink {
+  background: var(--ink-primary);
+  color: #FFFFFF;
+}
+
+wired-input, wired-textarea {
+  font-family: var(--font-body);
+  width: 100%;
+  background: var(--bg-surface);
+}
+
+wired-input.mono-input {
+  font-family: var(--font-mono);
+  font-size: 13px;
+}
+
+wired-progress {
+  width: 100%;
+  --wired-progress-color: var(--mint-accent);
+  --wired-progress-label-color: var(--ink-primary);
+  --wired-progress-label-background: rgba(255, 255, 255, 0.92);
+}
+
+wired-progress.progress-gold {
+  --wired-progress-color: var(--gold-accent);
+}
+
+wired-progress.progress-coral {
+  --wired-progress-color: var(--coral-accent);
+}
+
+wired-spinner {
+  color: var(--mint-accent);
+}
+
+wired-checkbox {
+  font-family: var(--font-body);
+  font-size: 14px;
+  color: var(--ink-primary);
+}
+
+wired-combo {
+  font-family: var(--font-body);
+  --wired-combo-popup-bg: #FFFFFF;
+  --wired-item-selected-bg: var(--gold-fill);
+  --wired-item-selected-color: var(--ink-primary);
+  z-index: var(--z-combo);
+}
+
+wired-combo wired-item {
+  opacity: 1 !important;
+  display: block;
+  color: var(--ink-primary);
+  --wired-item-selected-bg: var(--gold-fill);
+  --wired-item-selected-color: var(--ink-primary);
+}
+
+wired-divider {
+  display: block;
+  width: 100%;
+  color: var(--ink-primary);
+}
