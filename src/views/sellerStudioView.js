@@ -81,8 +81,9 @@ function slugify(str) {
 export function renderSellerStudioView(container, navigate, goBack) {
   clearAnnotations();
   const state = getState();
-  if (!draft.payoutWallet) {
-    draft.payoutWallet = state.seller.payoutWallet;
+  // P0-6: Only pre-fill payoutWallet with a real connected full Solana public key (never a truncated placeholder)
+  if (!draft.payoutWallet && state.wallet.connectedReal && state.wallet.fullAddress) {
+    draft.payoutWallet = state.wallet.fullAddress;
   }
 
   const numericPrice = Math.min(2.0, Math.max(0.05, Number(draft.priceUsdc) || 0.25));
@@ -190,8 +191,8 @@ export function renderSellerStudioView(container, navigate, goBack) {
                   <wired-input id="studio-price" class="mono-input" type="number" step="0.05" min="0.05" max="2.00" value="${escapeHtml(draft.priceUsdc)}"></wired-input>
                 </div>
                 <div class="form-field">
-                  <label class="form-label">Solana Payout Wallet (Non-Custodial 95%)</label>
-                  <wired-input id="studio-wallet" class="mono-input" value="${escapeHtml(draft.payoutWallet)}" placeholder="7xKX...9mPq"></wired-input>
+                  <label class="form-label">Solana Payout Wallet (Full Base58 Public Key — 95% Direct)</label>
+                  <wired-input id="studio-wallet" class="mono-input" value="${escapeHtml(draft.payoutWallet)}" placeholder="Full 32-44 char Solana wallet address..."></wired-input>
                 </div>
               </div>
             </div>
@@ -313,7 +314,7 @@ export function renderSellerStudioView(container, navigate, goBack) {
     setText('#preview-share-url', url);
     setText('#preview-seller-gets', `$${(p * 0.95).toFixed(4)} USDC (95%)`);
     setText('#preview-payka-fee', `$${(p * 0.05).toFixed(4)} USDC`);
-    setText('#preview-wallet', draft.payoutWallet || '7xKX...9mPq');
+    setText('#preview-wallet', draft.payoutWallet || 'Enter full Solana wallet address');
     setText('#blink-price-badge', `$${p.toFixed(2)} USDC`);
     setText('#blink-title', draft.name || 'Untitled payKA Endpoint');
     setText('#blink-url-sub', url);
@@ -437,6 +438,12 @@ export function renderSellerStudioView(container, navigate, goBack) {
       return;
     }
 
+    if (!/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(walletVal)) {
+      playGuardrailAlert();
+      showToast('Enter a valid full Base58 Solana payout wallet address (32-44 chars).', 'coral');
+      return;
+    }
+
     const chosenFeeds = COINGECKO_DATA_FEEDS.filter((f) =>
       draft.selectedFeedIds.includes(f.id)
     );
@@ -458,7 +465,7 @@ export function renderSellerStudioView(container, navigate, goBack) {
         coingeckoFeeds: chosenFeeds.map((f) => f.id),
         prompt: promptVal,
         priceUsdc: priceNum,
-        payoutWallet: walletVal || getState().wallet.fullAddress,
+        payoutWallet: walletVal,
       });
 
       const created = publishSellerTool(apiRes.plugin);

@@ -47,7 +47,9 @@ import {
   DEFAULT_SELLER_WALLET,
   MAX_TX_AGE_SECONDS,
   jsonResponse,
+  shortAddress,
   extractPaymentSignature,
+  extractPaymentChallengeId,
   verifyPaymentSignature,
   buildPaymentReceiptHeaders,
   getSolanaRpcUrl,
@@ -55,7 +57,10 @@ import {
   getExpectedUsdcMint,
   isDevnetRpc,
   isDemoSignatureAllowed,
+  loadStoredChallenge,
+  findTransactionSignatureByReference,
 } from './solana402';
+import { isValidSolanaPublicKey } from './solanaTx';
 import { handleMcpRequest } from './mcp';
 import {
   handleActionsJson,
@@ -67,6 +72,7 @@ import {
   handleTelegramWebhook,
   handleTelegramStatus,
   handleTelegramSetup,
+  handleTelegramDeliver,
 } from './telegram';
 
 const DEFAULT_BONK_MINT = 'DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263';
@@ -79,8 +85,8 @@ export default {
 
     const url = new URL(request.url);
     const path = url.pathname.replace(/\/+$/, '') || '/';
-    const sellerWallet =
-      url.searchParams.get('seller') || env.PAYKA_TREASURY_WALLET || DEFAULT_SELLER_WALLET;
+    // P0-1: NEVER accept a payee from request query params — always resolve server-side!
+    const treasuryWallet = (env.PAYKA_TREASURY_WALLET || DEFAULT_SELLER_WALLET).trim();
 
     try {
       // 1. Health & Discovery
@@ -95,17 +101,21 @@ export default {
         return jsonResponse({
           ok: true,
           service: 'payKA Unified x402 Worker',
-          version: '1.3.0',
+          version: '1.4.0',
           origin: url.origin,
           kv_bound: Boolean(env.PAYKA_TOOLS),
           custom_plugins_count: customPlugins.length,
           coingecko_tier: getCoinGeckoTierLabel(env),
           solana_network: isDevnetRpc(env) ? 'solana-devnet' : 'solana-mainnet',
           usdc_mint: getExpectedUsdcMint(env),
+          treasury_wallet: treasuryWallet,
+          treasury_wallet_short: shortAddress(treasuryWallet),
           custom_solana_rpc_secret: isCustomRpc,
           allow_demo_signature: isDemoSignatureAllowed(env),
           telegram_bot_configured: Boolean((env.TELEGRAM_BOT_TOKEN || '').trim()),
           strict_split_verification: true,
+          challenge_reference_binding: true,
+          two_phase_redemption: true,
           max_tx_age_seconds: MAX_TX_AGE_SECONDS,
           replay_protection: Boolean(env.PAYKA_TOOLS)
             ? 'Cloudflare KV (used_sig:<tx>, 7d TTL)'
@@ -114,6 +124,8 @@ export default {
           endpoints: [
             'GET  /api/v1/plugins',
             'POST /api/v1/plugins',
+            'PATCH /api/v1/plugins/:slug (Ed25519 owner signature required)',
+            'GET  /api/v1/challenge-status?challengeId=<id> (Solana Pay reference lookup)',
             'POST /api/v1/solana-rpc (whitelisted wallet tx helper)',
             'GET  /api/v1/run/:slug?mint=<SOLANA_MINT>',
             'GET  /api/v1/rug-check?mint=<SOLANA_MINT> ($0.25 USDC)',
@@ -125,11 +137,36 @@ export default {
             'POST /api/v1/telegram/webhook (Telegram Bot webhook)',
             'GET  /api/v1/telegram/status (Telegram Bot status)',
             'POST /api/v1/telegram/setup (Register Telegram webhook + commands)',
+            'POST /api/v1/telegram/deliver (HMAC-verified Mini App -> Telegram delivery)',
             'POST /mcp (JSON-RPC 2.0 MCP Server — 6 built-ins + dynamic KV plugins)',
-            'GET  /actions.json & GET/POST /api/actions/:slug (Solana Blinks)',
+            'GET  /actions.json & GET/POST /api/actions/:slug (Solana Blinks wire tx)',
             'GET  /blink/:slug (X / OpenGraph Share Card & Blink Landing Page)',
           ],
           timestamp: new Date().toISOString(),
+        });
+      }
+
+      // 1a. Solana Pay Challenge Reference Lookup (Powers Mobile & Telegram Auto-Detection — P0-7)
+      if (path === '/api/v1/challenge-status' && request.method === 'GET') {
+        const challengeId = (url.searchParams.get('challengeId') || '').trim();
+        if (!challengeId) {
+          return jsonResponse({ ok: false, error: 'missing_challenge_id' }, 400);
+        }
+        const stored = await loadStoredChallenge(challengeId, env);
+        if (!stored) {
+          return jsonResponse({ ok: false, found: false, expired: true }, 404);
+        }
+        if (Date.now() > Date.parse(stored.expires_at)) {
+          return jsonResponse({ ok: false, found: false, expired: true }, 410);
+        }
+        const lookup = await findTransactionSignatureByReference(stored.reference, env);
+        return jsonResponse({
+          ok: true,
+          challenge_id: stored.challenge_id,
+          reference: stored.reference,
+          expires_at: stored.expires_at,
+          paid: lookup.found,
+          signature: lookup.signature || null,
         });
       }
 
@@ -214,14 +251,17 @@ export default {
       if (path === '/api/v1/telegram/setup' && request.method === 'POST') {
         return await handleTelegramSetup(request, env);
       }
+      if (path === '/api/v1/telegram/deliver' && request.method === 'POST') {
+        return await handleTelegramDeliver(request, env);
+      }
 
-      // 5. Dedicated Built-In Live CoinGecko Pro Endpoints (Tools 1–6)
+      // 5. Dedicated Built-In Live CoinGecko Pro Endpoints (Tools 1–6 — ALWAYS pay server treasuryWallet, P0-1)
       if (path === '/api/v1/rug-check' && request.method === 'GET') {
         return await handlePaidTool({
           request,
           env,
           priceUsdc: 0.25,
-          sellerWallet,
+          sellerWallet: treasuryWallet,
           run: (mint) => getRugCheckReport(mint, env),
         });
       }
@@ -231,7 +271,7 @@ export default {
           request,
           env,
           priceUsdc: 0.1,
-          sellerWallet,
+          sellerWallet: treasuryWallet,
           run: (mint) => getWhyMovedReport(mint, env),
         });
       }
@@ -243,7 +283,7 @@ export default {
           request,
           env,
           priceUsdc: 0.05,
-          sellerWallet,
+          sellerWallet: treasuryWallet,
           run: (mint) => getSwapGuardReport(mint, quoteNum, env),
         });
       }
@@ -253,7 +293,7 @@ export default {
           request,
           env,
           priceUsdc: 0.15,
-          sellerWallet,
+          sellerWallet: treasuryWallet,
           run: (mint) => getNewPoolScoutReport(mint, env),
         });
       }
@@ -263,7 +303,7 @@ export default {
           request,
           env,
           priceUsdc: 0.5,
-          sellerWallet,
+          sellerWallet: treasuryWallet,
           run: (mint) => getDaoTreasuryAuditReport(mint, env),
         });
       }
@@ -273,7 +313,7 @@ export default {
           request,
           env,
           priceUsdc: 0.2,
-          sellerWallet,
+          sellerWallet: treasuryWallet,
           run: (mint) => getWhaleFlowReport(mint, env),
         });
       }
@@ -301,11 +341,22 @@ export default {
           );
         }
 
+        const resolvedPayee = plugin.isCustomSellerTool ? plugin.payoutWallet : treasuryWallet;
+        if (!isValidSolanaPublicKey(resolvedPayee)) {
+          return jsonResponse(
+            {
+              error: 'invalid_plugin_payout_wallet',
+              message: `Plugin "${plugin.slug}" has an invalid payout wallet and cannot accept payments.`,
+            },
+            500
+          );
+        }
+
         return await handlePaidTool({
           request,
           env,
           priceUsdc: plugin.priceUsdc,
-          sellerWallet: plugin.payoutWallet || sellerWallet,
+          sellerWallet: resolvedPayee,
           run: (mint) => {
             if (!plugin.isCustomSellerTool) {
               if (plugin.id === 'spike-explainer') return getWhyMovedReport(mint, env);
@@ -353,19 +404,22 @@ async function handlePaidTool(params: {
   const url = new URL(params.request.url);
   const mint = (url.searchParams.get('mint') || DEFAULT_BONK_MINT).trim();
 
-  if (!isValidSolanaMint(mint)) {
+  // P0-5: Validate 32-byte Solana mint BEFORE checking or verifying payment!
+  if (!isValidSolanaMint(mint) || !isValidSolanaPublicKey(mint)) {
     return jsonResponse(
       {
         error: 'invalid_mint',
-        message: `Invalid Solana token mint "${mint}". Expected a 32–44 char Base58 public key.`,
+        message: `Invalid Solana token mint "${mint}". Expected a valid 32-byte Base58 public key.`,
       },
       400
     );
   }
 
   const sig = extractPaymentSignature(params.request);
+  const challengeId = extractPaymentChallengeId(params.request);
   const verification = await verifyPaymentSignature({
     signature: sig,
+    challengeId,
     amountUsdc: params.priceUsdc,
     recipient: params.sellerWallet,
     resource: `${url.pathname}?mint=${mint}`,
@@ -378,6 +432,9 @@ async function handlePaidTool(params: {
 
   try {
     const report = await params.run(mint);
+    // P0-5: Commit redemption ONLY AFTER CoinGecko succeeds so upstream errors never burn payments!
+    await verification.commitRedemption();
+
     return jsonResponse(
       {
         status: '200 OK',
@@ -391,7 +448,8 @@ async function handlePaidTool(params: {
     return jsonResponse(
       {
         error: 'coingecko_upstream_error',
-        message: err instanceof Error ? err.message : String(err),
+        payment_redeemed: false,
+        message: `CoinGecko upstream failed (your payment was NOT burned — retry with the same signature and challenge ID): ${err instanceof Error ? err.message : String(err)}`,
       },
       502
     );

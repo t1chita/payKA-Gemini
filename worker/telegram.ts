@@ -45,6 +45,8 @@ import {
   isDemoSignatureAllowed,
   getExpectedUsdcMint,
   isDevnetRpc,
+  createAndStoreChallenge,
+  findTransactionSignatureByReference,
 } from './solana402';
 
 // ---------------------------------------------------------------------------
@@ -147,6 +149,8 @@ export interface PendingToolCheck {
   symbolHint?: string;
   priceUsdc: number;
   sellerWallet: string;
+  challengeId?: string;
+  reference?: string;
   quotePrice?: number | null;
   approvedOnce: boolean;
   createdAt: string;
@@ -640,6 +644,30 @@ async function sendTokenToolPicker(
   });
 }
 
+async function computeTelegramDeliverToken(
+  chatId: number,
+  challengeId: string,
+  env: WorkerEnv
+): Promise<string> {
+  const secret = (env.TELEGRAM_WEBHOOK_SECRET || env.TELEGRAM_BOT_TOKEN || 'payka-local-dev-tkt').trim();
+  const key = await crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+  const sigBuf = await crypto.subtle.sign(
+    'HMAC',
+    key,
+    new TextEncoder().encode(`${chatId}:${challengeId}`)
+  );
+  return Array.from(new Uint8Array(sigBuf))
+    .slice(0, 16)
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
 async function initiateToolCheckout(params: {
   chatId: number;
   isPrivate: boolean;
@@ -712,14 +740,29 @@ async function initiateToolCheckout(params: {
     return;
   }
 
-  // Issue HTTP 402 Payment Challenge
+  // Issue server-stored HTTP 402 Payment Challenge with unique Solana Pay reference key (P0-3 & P0-7)
+  const storedChallenge = await createAndStoreChallenge({
+    amountUsdc: plugin.priceUsdc,
+    recipient: sellerWallet,
+    resource: `/api/v1/run/${plugin.slug}?mint=${mint}`,
+    env,
+  });
+
+  if (state.pendingCheck) {
+    state.pendingCheck.challengeId = storedChallenge.challenge_id;
+    state.pendingCheck.reference = storedChallenge.reference;
+  }
+
   const sellerUsdc = Number((plugin.priceUsdc * 0.95).toFixed(4));
   const platformUsdc = Number((plugin.priceUsdc - sellerUsdc).toFixed(4));
   const networkLabel = isDevnetRpc(env) ? 'solana-devnet' : 'solana-mainnet';
   const usdcMint = getExpectedUsdcMint(env);
   const demoAllowed = isDemoSignatureAllowed(env);
+  const deliverToken = await computeTelegramDeliverToken(chatId, storedChallenge.challenge_id, env);
 
-  const miniAppUrl = `${baseUrl}/?tg=1&tool=${encodeURIComponent(plugin.slug)}&mint=${encodeURIComponent(mint)}&chat=${chatId}`;
+  const actionUrl = `solana-action:${baseUrl}/api/actions/${encodeURIComponent(plugin.slug)}?mint=${encodeURIComponent(mint)}&challengeId=${encodeURIComponent(storedChallenge.challenge_id)}`;
+  const dialToPayUrl = `https://dial.to/?action=${encodeURIComponent(actionUrl)}`;
+  const miniAppUrl = `${baseUrl}/?tg=1&tool=${encodeURIComponent(plugin.slug)}&mint=${encodeURIComponent(mint)}&challengeId=${encodeURIComponent(storedChallenge.challenge_id)}&chat=${chatId}&tkt=${deliverToken}`;
 
   const textHtml = [
     `<b>HTTP 402 Payment Required</b>`,
@@ -727,18 +770,19 @@ async function initiateToolCheckout(params: {
     `Tool: <b>${esc(plugin.title)}</b>`,
     `Target: ${symbolHint ? `<b>${esc(symbolHint)}</b> ` : ''}<code>${esc(shortAddress(mint))}</code>`,
     `Amount: <code>$${plugin.priceUsdc.toFixed(2)} USDC</code> (${networkLabel})`,
-    `Atomic Split: 95% Seller (<code>$${sellerUsdc.toFixed(4)}</code>) / 5% payKA (<code>$${platformUsdc.toFixed(4)}</code>)`,
-    `Seller Wallet: <code>${esc(shortAddress(sellerWallet))}</code>`,
-    `Treasury Wallet: <code>${esc(shortAddress(treasuryWallet))}</code>`,
-    `USDC Mint: <code>${esc(shortAddress(usdcMint))}</code>`,
+    `Split: 95% Seller (<code>$${sellerUsdc.toFixed(4)}</code>) / 5% payKA (<code>$${platformUsdc.toFixed(4)}</code>)`,
+    `Challenge: <code>${esc(storedChallenge.challenge_id)}</code>`,
+    `Seller: <code>${esc(shortAddress(sellerWallet))}</code> | USDC: <code>${esc(shortAddress(usdcMint))}</code>`,
     ``,
-    `<b>How to Unlock:</b>`,
-    `1. Tap <b>Pay in payKA Mini App</b> to sign with Phantom, Solflare, or Backpack.`,
-    `2. Or paste your confirmed Solana tx signature (or send <code>/pay &lt;tx_signature&gt;</code>).`,
+    `<b>Mobile &amp; Desktop Unlock:</b>`,
+    `1. Tap <b>Pay via Solana Pay Wallet</b> (or <b>Mini App</b>) to sign the atomic 95/5 transfer.`,
+    `2. Tap <b>Check Payment Status</b> below — payKA detects your payment automatically via its reference key.`,
   ].join('\n');
 
   const rows: TelegramInlineButton[][] = [
-    [buildAppButton(`Pay $${plugin.priceUsdc.toFixed(2)} in payKA Mini App`, miniAppUrl, isPrivate)],
+    [{ text: `Pay $${plugin.priceUsdc.toFixed(2)} via Solana Pay Wallet`, url: dialToPayUrl }],
+    [buildAppButton(`Open payKA Mini App Checkout`, miniAppUrl, isPrivate)],
+    [{ text: 'Check Payment Status', callback_data: 'check_pay' }],
   ];
   if (demoAllowed) {
     rows.push([{ text: 'Unlock via Local Dev Sandbox', callback_data: 'dev_unlock' }]);
@@ -794,9 +838,10 @@ async function handlePaymentAndUnlock(params: {
     return;
   }
 
-  // Strict Fail-Closed x402 Solana Verification (95/5 split, 5-min freshness, KV replay lock)
+  // Strict Fail-Closed x402 Solana Verification (challenge reference + atomic integer 95/5 split)
   const verification = await verifyPaymentSignature({
     signature,
+    challengeId: pending.challengeId,
     amountUsdc: pending.priceUsdc,
     recipient: pending.sellerWallet,
     resource: `/api/v1/run/${plugin.slug}?mint=${pending.mint}`,
@@ -819,7 +864,7 @@ async function handlePaymentAndUnlock(params: {
           ``,
           `${esc(reason)}`,
           ``,
-          `Pending check remains open for <b>${esc(plugin.title)}</b> (<code>$${pending.priceUsdc.toFixed(2)} USDC</code>). Submit a fresh finalized Solana USDC tx signature or pay via the Mini App.`,
+          `Pending check remains open for <b>${esc(plugin.title)}</b> (<code>$${pending.priceUsdc.toFixed(2)} USDC</code>). Complete checkout via Solana Pay or tap Check Payment Status.`,
         ].join('\n'),
         parse_mode: 'HTML',
       },
@@ -827,7 +872,7 @@ async function handlePaymentAndUnlock(params: {
     return;
   }
 
-  // Fetch 100% live CoinGecko Pro data
+  // Fetch 100% live CoinGecko Pro data BEFORE burning the signature (P0-5)
   let report: GroundedReportResponse;
   try {
     report = await executePluginReport(plugin, pending.mint, pending.quotePrice ?? null, env);
@@ -836,12 +881,15 @@ async function handlePaymentAndUnlock(params: {
       method: 'sendMessage',
       payload: {
         chat_id: chatId,
-        text: `<b>CoinGecko Upstream Error</b>\nPayment verified (<code>${esc(verification.receipt.short_signature)}</code>), but CoinGecko returned an error: ${esc(err instanceof Error ? err.message : String(err))}`,
+        text: `<b>CoinGecko Upstream Error</b>\nPayment (<code>${esc(verification.receipt.short_signature)}</code>) was NOT burned because CoinGecko returned an error: ${esc(err instanceof Error ? err.message : String(err))}\nTap Check Payment Status to retry safely.`,
         parse_mode: 'HTML',
       },
     });
     return;
   }
+
+  // P0-5: Commit signature redemption ONLY AFTER live CoinGecko report succeeded!
+  await verification.commitRedemption();
 
   // Update persisted user spend & receipts
   state.dailySpent = Number((state.dailySpent + pending.priceUsdc).toFixed(4));
@@ -1180,6 +1228,39 @@ export async function processTelegramUpdate(
             env,
             baseUrl,
             transport,
+          });
+        }
+      }
+    } else if (data === 'check_pay') {
+      if (!state.pendingCheck?.reference) {
+        await transport({
+          method: 'sendMessage',
+          payload: {
+            chat_id: chatId,
+            text: `<b>No Active Payment Challenge</b>\nPaste a Solana token mint or ticker and select a tool first.`,
+            parse_mode: 'HTML',
+          },
+        });
+      } else {
+        const lookup = await findTransactionSignatureByReference(state.pendingCheck.reference, env);
+        if (lookup.found && lookup.signature) {
+          await handlePaymentAndUnlock({
+            chatId,
+            isPrivate,
+            signature: lookup.signature,
+            state,
+            env,
+            baseUrl,
+            transport,
+          });
+        } else {
+          await transport({
+            method: 'sendMessage',
+            payload: {
+              chat_id: chatId,
+              text: `<b>Payment Not Confirmed Yet</b>\nNo confirmed Solana transfer was found yet for challenge <code>${esc(state.pendingCheck.challengeId || '')}</code>. Complete signing in your wallet and tap Check Payment Status again in a few seconds.`,
+              parse_mode: 'HTML',
+            },
           });
         }
       }
@@ -1541,13 +1622,13 @@ export async function handleTelegramWebhook(request: Request, env: WorkerEnv): P
       return;
     }
     const res = await callTelegramApi(token, action.method, action.payload);
-    // If photo fetch fails transiently, fall back to plain text so the user never misses a reply
+    // If photo fetch or HTML formatting fails transiently, fall back to safe plain text (no parse_mode)
     if (!res.ok && action.method === 'sendPhoto') {
-      const fallbackText = String(action.payload.caption || 'payKA update');
+      const rawCaption = String(action.payload.caption || 'payKA update');
+      const plainText = rawCaption.replace(/<[^>]+>/g, '');
       const fb = await callTelegramApi(token, 'sendMessage', {
         chat_id: action.payload.chat_id,
-        text: fallbackText,
-        parse_mode: 'HTML',
+        text: plainText,
         ...(action.payload.reply_markup ? { reply_markup: action.payload.reply_markup } : {}),
       });
       actionsDispatched.push({ method: 'sendMessage_fallback', delivered: fb.ok });
@@ -1647,4 +1728,69 @@ export async function handleTelegramSetup(request: Request, env: WorkerEnv): Pro
     set_webhook: setWebhookRes.body,
     set_commands: setCommandsRes.body,
   });
+}
+
+/**
+ * POST /api/v1/telegram/deliver — HMAC-authenticated callback allowing the payKA Mini App
+ * to deliver an already-unlocked, verified report card straight back into the user's Telegram chat (P0-7).
+ */
+export async function handleTelegramDeliver(request: Request, env: WorkerEnv): Promise<Response> {
+  const token = normalizeBotToken(env.TELEGRAM_BOT_TOKEN);
+  if (!token) {
+    return jsonResponse({ ok: false, error: 'bot_not_configured' }, 400);
+  }
+
+  let body: {
+    chatId?: number;
+    challengeId?: string;
+    deliverToken?: string;
+    slug?: string;
+    mint?: string;
+    signature?: string;
+  };
+  try {
+    body = (await request.json()) as any;
+  } catch {
+    return jsonResponse({ ok: false, error: 'invalid_json' }, 400);
+  }
+
+  const chatId = Number(body.chatId);
+  const challengeId = String(body.challengeId || '').trim();
+  const deliverToken = String(body.deliverToken || '').trim();
+  const signature = String(body.signature || '').trim();
+
+  if (!Number.isFinite(chatId) || !challengeId || !deliverToken || !signature) {
+    return jsonResponse({ ok: false, error: 'missing_fields' }, 400);
+  }
+
+  const expectedToken = await computeTelegramDeliverToken(chatId, challengeId, env);
+  if (deliverToken !== expectedToken) {
+    return jsonResponse({ ok: false, error: 'invalid_deliver_token' }, 401);
+  }
+
+  const state = await loadTelegramUserState(chatId, env);
+  if (!state.pendingCheck || state.pendingCheck.challengeId !== challengeId) {
+    return jsonResponse({ ok: false, error: 'challenge_not_pending' }, 404);
+  }
+
+  const origin = new URL(request.url).origin;
+  const baseUrl = getBaseUrl(env, origin);
+  let delivered = false;
+  const transport: TelegramTransport = async (action) => {
+    const res = await callTelegramApi(token, action.method, action.payload);
+    if (res.ok) delivered = true;
+  };
+
+  await handlePaymentAndUnlock({
+    chatId,
+    isPrivate: chatId > 0,
+    signature,
+    state,
+    env,
+    baseUrl,
+    transport,
+  });
+  await saveTelegramUserState(state, env);
+
+  return jsonResponse({ ok: delivered });
 }

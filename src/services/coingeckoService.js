@@ -126,6 +126,9 @@ export async function fetchGroundedReport(tool, mintInput, settlement, extra = {
     throw new Error('Missing PAYMENT-SIGNATURE from x402 settlement step.');
   }
 
+  const challengeId =
+    settlement?.challengeId || settlement?.proofHeader?.['X-Payment-Challenge-Id'] || '';
+
   const startedAt = performance.now();
   let res;
   try {
@@ -133,6 +136,7 @@ export async function fetchGroundedReport(tool, mintInput, settlement, extra = {
       method: 'GET',
       headers: {
         'PAYMENT-SIGNATURE': sig,
+        ...(challengeId ? { 'X-Payment-Challenge-Id': challengeId } : {}),
         Accept: 'application/json',
       },
     });

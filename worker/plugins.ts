@@ -30,6 +30,10 @@ import {
   jsonResponse,
   shortAddress,
 } from './solana402';
+import {
+  isValidSolanaPublicKey,
+  verifySolanaEd25519Signature,
+} from './solanaTx';
 
 export interface PaykaPluginRecord {
   id: string;
@@ -43,6 +47,7 @@ export interface PaykaPluginRecord {
   prompt: string;
   priceUsdc: number;
   payoutWallet: string;
+  ownerWallet?: string;
   sellerWallet: string;
   sellerName: string;
   badge: string;
@@ -324,6 +329,11 @@ export async function handleListPlugins(env: WorkerEnv): Promise<Response> {
 
 /**
  * POST /api/v1/plugins — Persists a new Seller Studio plugin into PAYKA_TOOLS KV.
+ *
+ * Security Guarantees (P0-2, P0-6, P1-16):
+ *  - Rejects existing slugs with HTTP 409 (no silent overwrites or payout hijacking).
+ *  - Strictly validates `payoutWallet` as a 32-byte Base58 Solana public key.
+ *  - Bounds field lengths and stores immutable `ownerWallet` for signed PATCH auth.
  */
 export async function handleCreatePlugin(request: Request, env: WorkerEnv): Promise<Response> {
   let body: Record<string, any>;
@@ -333,19 +343,31 @@ export async function handleCreatePlugin(request: Request, env: WorkerEnv): Prom
     return jsonResponse({ error: 'invalid_json', message: 'Expected valid JSON body.' }, 400);
   }
 
-  const title = String(body.title || body.name || '').trim();
+  const title = String(body.title || body.name || '').trim().slice(0, 64);
   if (!title || title.length < 2) {
-    return jsonResponse({ error: 'invalid_title', message: 'Plugin title is required.' }, 400);
+    return jsonResponse({ error: 'invalid_title', message: 'Plugin title is required (2-64 chars).' }, 400);
   }
 
-  const slug = normalizeSlug(body.slug || title);
+  const slug = normalizeSlug(body.slug || title).slice(0, 48);
   if (!slug || slug.length < 2) {
-    return jsonResponse({ error: 'invalid_slug', message: 'Provide a valid URL slug (letters, numbers, hyphens).' }, 400);
+    return jsonResponse({ error: 'invalid_slug', message: 'Provide a valid URL slug (2-48 letters, numbers, hyphens).' }, 400);
   }
 
   if (BUILTIN_PLUGINS.some((p) => p.slug === slug || p.id === slug)) {
     return jsonResponse(
       { error: 'slug_reserved', message: `Slug "${slug}" is reserved by a built-in payKA tool. Choose a custom slug.` },
+      409
+    );
+  }
+
+  // P0-2: Reject overwrite of an existing custom plugin slug
+  const existing = await getCustomPluginBySlug(slug, env);
+  if (existing) {
+    return jsonResponse(
+      {
+        error: 'slug_already_exists',
+        message: `Slug "${slug}" is already registered by another creator. Choose a different slug.`,
+      },
       409
     );
   }
@@ -358,40 +380,56 @@ export async function handleCreatePlugin(request: Request, env: WorkerEnv): Prom
     );
   }
 
-  const rawFeeds: string[] = Array.isArray(body.coingeckoFeeds)
-    ? body.coingeckoFeeds.map(String)
-    : Array.isArray(body.endpoints)
-    ? body.endpoints.map(String)
-    : ['cg-token-info', 'cg-pools'];
+  // P0-6: Strictly validate payoutWallet as a real 32-byte Base58 Solana public key (no placeholders)
+  const payoutWallet = String(body.payoutWallet || '').trim();
+  if (!isValidSolanaPublicKey(payoutWallet)) {
+    return jsonResponse(
+      {
+        error: 'invalid_payout_wallet',
+        message:
+          'A valid full 32-byte Base58 Solana payoutWallet public key is required (truncated placeholders like "7xKX...9mPq" are rejected).',
+      },
+      400
+    );
+  }
 
-  const endpoints = rawFeeds.map((f) => FEED_TO_ENDPOINT[f] || f);
-  const payoutWallet = String(body.payoutWallet || env.PAYKA_TREASURY_WALLET || DEFAULT_SELLER_WALLET).trim();
-  const origin = env.PUBLIC_BASE_URL || new URL(request.url).origin;
+  const allowedFeedIds = new Set(Object.keys(FEED_TO_ENDPOINT));
+  const rawFeeds: string[] = (
+    Array.isArray(body.coingeckoFeeds)
+      ? body.coingeckoFeeds.map(String)
+      : ['cg-token-info', 'cg-pools']
+  )
+    .filter((f) => allowedFeedIds.has(f))
+    .slice(0, 6);
 
-  const existing = await getCustomPluginBySlug(slug, env);
+  const effectiveFeeds = rawFeeds.length > 0 ? rawFeeds : ['cg-token-info', 'cg-pools'];
+  const endpoints = effectiveFeeds.map((f) => FEED_TO_ENDPOINT[f]);
+  const origin = (env.PUBLIC_BASE_URL || new URL(request.url).origin).replace(/\/+$/, '');
+
   const record: PaykaPluginRecord = {
-    id: existing?.id || `kv_${slug}`,
+    id: `kv_${slug}`,
     slug,
     title,
     name: title,
-    category: String(body.category || 'Community Built').trim(),
+    category: String(body.category || 'Community Built').trim().slice(0, 40),
     description:
-      String(body.description || '').trim() ||
-      `Custom CoinGecko Analyst API check (${rawFeeds.length} live feeds) published via payKA Seller Studio.`,
-    coingeckoFeeds: rawFeeds,
-    endpoints: endpoints.length > 0 ? endpoints : ['/onchain/networks/solana/tokens/{mint}'],
-    prompt: String(body.prompt || '').trim(),
+      String(body.description || '').trim().slice(0, 280) ||
+      `Custom CoinGecko Analyst API check (${effectiveFeeds.length} live feeds) published via payKA Seller Studio.`,
+    coingeckoFeeds: effectiveFeeds,
+    endpoints,
+    prompt: String(body.prompt || '').trim().slice(0, 1500),
     priceUsdc,
     payoutWallet,
+    ownerWallet: payoutWallet,
     sellerWallet: shortAddress(payoutWallet),
     sellerName: 'Indie Builder (KV)',
     badge: 'KV Live Plugin',
     mcpReady: true,
     paused: false,
-    ownedByUser: true,
+    ownedByUser: false,
     isCustomSellerTool: true,
-    callsCount: existing?.callsCount || 0,
-    createdAt: existing?.createdAt || new Date().toISOString(),
+    callsCount: 0,
+    createdAt: new Date().toISOString(),
   };
 
   await saveCustomPlugin(record, env);
@@ -404,6 +442,7 @@ export async function handleCreatePlugin(request: Request, env: WorkerEnv): Prom
       endpoints: {
         run_url: `${origin}/api/v1/run/${record.slug}?mint=<SOLANA_MINT>`,
         blink_url: `solana-action:${origin}/api/actions/${record.slug}`,
+        share_url: `${origin}/blink/${record.slug}`,
         mcp_tool_name: `payka_plugin_${record.slug.replace(/-/g, '_')}`,
       },
     },
@@ -412,7 +451,10 @@ export async function handleCreatePlugin(request: Request, env: WorkerEnv): Prom
 }
 
 /**
- * PATCH /api/v1/plugins/:slug — Persists pause/resume toggle in KV.
+ * PATCH /api/v1/plugins/:slug — Owner-authenticated pause/resume toggle (Ed25519 signature required).
+ *
+ * Canonical message signed by the plugin's ownerWallet:
+ *   `payKA-plugin-patch:${slug}:${Boolean(paused)}:${timestamp}`
  */
 export async function handlePatchPlugin(
   slug: string,
@@ -426,10 +468,62 @@ export async function handlePatchPlugin(
   let body: Record<string, any> = {};
   try {
     body = (await request.json()) as Record<string, any>;
-  } catch {}
-  if (typeof body.paused === 'boolean') {
-    existing.paused = body.paused;
+  } catch {
+    return jsonResponse({ error: 'invalid_json', message: 'Expected valid JSON body.' }, 400);
   }
+
+  if (typeof body.paused !== 'boolean') {
+    return jsonResponse({ error: 'invalid_patch', message: 'Boolean field "paused" is required.' }, 400);
+  }
+
+  const signer = String(body.signer || '').trim();
+  const signature = String(body.signature || '').trim();
+  const timestamp = Number(body.timestamp);
+
+  if (!signer || !signature || !Number.isFinite(timestamp)) {
+    return jsonResponse(
+      {
+        error: 'owner_signature_required',
+        message:
+          'PATCH requires owner Ed25519 wallet authentication: { paused, signer, timestamp, signature } signing "payKA-plugin-patch:<slug>:<paused>:<timestamp>".',
+      },
+      401
+    );
+  }
+
+  if (Math.abs(Date.now() - timestamp) > 300_000) {
+    return jsonResponse(
+      { error: 'signature_expired', message: 'Signed PATCH timestamp is outside the 5-minute validity window.' },
+      401
+    );
+  }
+
+  const ownerWallet = (existing.ownerWallet || existing.payoutWallet || '').trim();
+  if (!isValidSolanaPublicKey(ownerWallet) || signer !== ownerWallet) {
+    return jsonResponse(
+      {
+        error: 'forbidden_not_owner',
+        message: `Signer ${shortAddress(signer)} does not match plugin owner wallet ${shortAddress(ownerWallet)}.`,
+      },
+      403
+    );
+  }
+
+  const canonicalMessage = `payKA-plugin-patch:${existing.slug}:${String(body.paused)}:${String(timestamp)}`;
+  const validSig = await verifySolanaEd25519Signature({
+    publicKeyBase58: signer,
+    message: canonicalMessage,
+    signature,
+  });
+
+  if (!validSig) {
+    return jsonResponse(
+      { error: 'invalid_owner_signature', message: 'Ed25519 owner signature verification failed.' },
+      401
+    );
+  }
+
+  existing.paused = body.paused;
   await saveCustomPlugin(existing, env);
   return jsonResponse({ ok: true, plugin: existing });
 }

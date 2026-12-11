@@ -1,7 +1,7 @@
 /**
  * payKA — My Unlocks & Cap Dashboard View
  * Left: Buyer Spend-Cap Guardrail controls + Unlocked Receipt History ([View Report])
- * Right: Seller Non-Custodial USDC Earnings (live session earnings settled directly to 7xKX...9mPq)
+ * Right: Seller Non-Custodial USDC Earnings (live session earnings settled directly to creator wallet)
  *        + Active Seller Endpoints ([Pause/Resume], [Copy Blink], [Open payka.link Gate])
  */
 
@@ -13,6 +13,7 @@ import {
   getToolById,
 } from '../store.js';
 import { patchRemotePlugin } from '../services/paymentService.js';
+import { signPlainMessage } from '../services/solanaWallet.js';
 import { hydrateSketchIcons } from '../ui/roughGraphics.js';
 import { clearAnnotations } from '../ui/annotations.js';
 import { playClick, playUnlockSuccess, playGuardrailAlert } from '../ui/soundFX.js';
@@ -20,6 +21,7 @@ import {
   renderBackBarHtml,
   bindBackButton,
   buildXShareIntentUrl,
+  openWalletModal,
   refreshWiredElements,
   showToast,
   copyToClipboard,
@@ -30,7 +32,15 @@ export function renderDashboardView(container, navigate, goBack) {
   clearAnnotations();
   const state = getState();
   const remaining = getRemainingDailyCap();
-  const sellerTools = state.tools.filter((t) => t.ownedByUser);
+  const connectedPubkey = state.wallet.connectedReal ? state.wallet.fullAddress : '';
+  // P0-2: Scope seller endpoints strictly to plugins owned by the connected Solana creator wallet
+  const sellerTools = connectedPubkey
+    ? state.tools.filter(
+        (t) =>
+          t.isCustomSellerTool &&
+          (t.ownerWallet === connectedPubkey || t.payoutWallet === connectedPubkey)
+      )
+    : [];
 
   container.innerHTML = `
     <div class="view-enter">
@@ -173,7 +183,29 @@ export function renderDashboardView(container, navigate, goBack) {
               </div>
 
               <div class="stack-sm">
-                ${sellerTools
+                ${
+                  !connectedPubkey
+                    ? `
+                  <div style="padding: 14px; border: 2px dashed var(--border-ink); border-radius: 8px; background: var(--bg-canvas); text-align: center;">
+                    <div style="font-weight: 700; margin-bottom: 4px;">Connect Your Creator Solana Wallet</div>
+                    <div style="font-size: 12.5px; color: var(--ink-muted); margin-bottom: 10px;">
+                      Seller endpoint controls require Ed25519 wallet ownership verification so only you can pause or resume your published tools.
+                    </div>
+                    <wired-button id="dash-connect-seller-wallet" class="btn-gold" style="font-size: 12px;">
+                      Connect Solana Wallet
+                    </wired-button>
+                  </div>
+                `
+                    : sellerTools.length === 0
+                    ? `
+                  <div style="padding: 14px; border: 2px dashed var(--border-ink); border-radius: 8px; background: var(--bg-canvas); text-align: center;">
+                    <div style="font-weight: 700; margin-bottom: 4px;">No Seller Endpoints Owned by ${escapeHtml(state.wallet.address)}</div>
+                    <div style="font-size: 12.5px; color: var(--ink-muted);">
+                      Publish a custom CoinGecko endpoint in Seller Studio using this wallet to manage it here.
+                    </div>
+                  </div>
+                `
+                    : sellerTools
                   .map(
                     (tool) => `
                   <div class="seller-endpoint-item ${tool.paused ? 'is-paused' : ''}">
@@ -188,12 +220,12 @@ export function renderDashboardView(container, navigate, goBack) {
                     </div>
 
                     <div class="mono" style="font-size: 11.5px; color: var(--ink-muted); margin-bottom: 10px;">
-                      payka.link/${escapeHtml(tool.slug)} · ${tool.callsCount} calls · 95% → ${escapeHtml(tool.sellerWallet)}
+                      /blink/${escapeHtml(tool.slug)} · ${tool.callsCount} calls · 95% → ${escapeHtml(tool.sellerWallet)}
                     </div>
 
                     <div class="flex-row flex-wrap" style="gap: 8px;">
                       <wired-button class="js-toggle-pause" data-tool-id="${tool.id}" style="font-size: 11.5px;">
-                        ${tool.paused ? 'Resume' : 'Pause'}
+                        ${tool.paused ? 'Resume (Sign)' : 'Pause (Sign)'}
                       </wired-button>
                       <wired-button class="js-copy-blink" data-slug="${escapeHtml(tool.slug)}" style="font-size: 11.5px;">
                         Copy Blink
@@ -208,7 +240,8 @@ export function renderDashboardView(container, navigate, goBack) {
                   </div>
                 `
                   )
-                  .join('')}
+                  .join('')
+                }
               </div>
             </div>
           </wired-card>
@@ -260,21 +293,51 @@ export function renderDashboardView(container, navigate, goBack) {
     });
   });
 
-  // Pause / Resume seller endpoint (persisted in KV for custom plugins)
+  const connectSellerBtn = container.querySelector('#dash-connect-seller-wallet');
+  if (connectSellerBtn) {
+    connectSellerBtn.addEventListener('click', () => {
+      playClick();
+      openWalletModal();
+    });
+  }
+
+  // Pause / Resume seller endpoint (Ed25519 owner signature required — P0-2)
   container.querySelectorAll('.js-toggle-pause').forEach((btn) => {
     btn.addEventListener('click', async () => {
       playClick();
       const toolId = btn.getAttribute('data-tool-id');
-      const updated = toggleSellerToolPause(toolId);
-      if (updated) {
-        if (updated.isCustomSellerTool) {
-          patchRemotePlugin(updated.slug, { paused: updated.paused }).catch(() => {});
-        }
+      const tool = getToolById(toolId);
+      if (!tool || !tool.isCustomSellerTool) return;
+
+      const curState = getState();
+      if (!curState.wallet.connectedReal || !curState.wallet.fullAddress) {
+        playGuardrailAlert();
+        showToast('Connect your creator Solana wallet to sign this change.', 'gold');
+        openWalletModal();
+        return;
+      }
+
+      const nextPaused = !tool.paused;
+      const timestamp = Date.now();
+      const canonicalMsg = `payKA-plugin-patch:${tool.slug}:${String(nextPaused)}:${String(timestamp)}`;
+      try {
+        const signature = await signPlainMessage(canonicalMsg);
+        await patchRemotePlugin(tool.slug, {
+          paused: nextPaused,
+          signer: curState.wallet.fullAddress,
+          timestamp,
+          signature,
+        });
+        toggleSellerToolPause(toolId);
+        playUnlockSuccess();
         showToast(
-          `"${updated.name}" is now ${updated.paused ? 'PAUSED' : 'ACTIVE'}.`,
-          updated.paused ? 'gold' : 'mint'
+          `"${tool.name}" is now ${nextPaused ? 'PAUSED' : 'ACTIVE'} (Ed25519 verified).`,
+          nextPaused ? 'gold' : 'mint'
         );
         renderDashboardView(container, navigate, goBack);
+      } catch (err) {
+        playGuardrailAlert();
+        showToast(err.message || 'Could not update endpoint.', 'coral');
       }
     });
   });

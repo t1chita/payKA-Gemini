@@ -35,6 +35,8 @@ export async function probeWorkerHealth() {
       allowDemoSignature: Boolean(data?.allow_demo_signature),
       solanaNetwork: data?.solana_network || PAYMENT_CONFIG.NETWORK,
       usdcMint: data?.usdc_mint || PAYMENT_CONFIG.USDC_MINT,
+      treasuryWallet: data?.treasury_wallet || PAYMENT_CONFIG.PLATFORM_WALLET,
+      treasuryWalletShort: data?.treasury_wallet_short || '7xKX...gAsU',
       strictSplitVerification: Boolean(data?.strict_split_verification),
     };
   } catch {
@@ -80,8 +82,37 @@ export async function patchRemotePlugin(slug, patch) {
     headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
     body: JSON.stringify(patch),
   });
-  if (!res.ok) return null;
-  return res.json();
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.message || `Failed to update plugin (HTTP ${res.status})`);
+  }
+  return data;
+}
+
+/**
+ * Polls `GET /api/v1/challenge-status` to detect confirmed Solana Pay payments by reference key (P0-7).
+ */
+export async function checkChallengeStatus(challengeId) {
+  const base = getState().workerBaseUrl || PAYMENT_CONFIG.WORKER_BASE_URL;
+  const res = await fetch(
+    `${base}/api/v1/challenge-status?challengeId=${encodeURIComponent(challengeId)}`,
+    { headers: { Accept: 'application/json' } }
+  );
+  const data = await res.json().catch(() => ({}));
+  return { ok: res.ok, status: res.status, ...data };
+}
+
+/**
+ * Notifies the payKA Telegram Bot to deliver the verified unlocked report back into the chat (P0-7).
+ */
+export async function deliverTelegramReport({ chatId, challengeId, deliverToken, slug, mint, signature }) {
+  const base = getState().workerBaseUrl || PAYMENT_CONFIG.WORKER_BASE_URL;
+  const res = await fetch(`${base}/api/v1/telegram/deliver`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify({ chatId, challengeId, deliverToken, slug, mint, signature }),
+  });
+  return res.json().catch(() => ({ ok: false }));
 }
 
 /**
@@ -211,6 +242,7 @@ export async function requestX402Challenge(tool, mint, extra = {}) {
     endpoint: `GET ${liveUrl}`,
     endpointUrl: liveUrl,
     challengeId: pr.challenge_id || res.headers.get('X-Payment-Challenge-Id') || '',
+    reference: pr.reference || res.headers.get('X-Payment-Reference') || '',
     timestamp: new Date().toISOString(),
     expiresAt: pr.expires_at || '',
     challengeMs,
@@ -223,7 +255,7 @@ export async function requestX402Challenge(tool, mint, extra = {}) {
       'X-Payment-Network': pr.network || 'solana',
       'X-Payment-Token': pr.currency || 'USDC',
       'X-Payment-Amount-USDC': pr.amount || price.toFixed(2),
-      'X-Payment-Recipient': pr.recipient || tool.sellerWallet,
+      'X-Payment-Recipient': pr.recipient || tool.payoutWallet || tool.sellerWallet,
       'X-Payment-Platform-Wallet':
         pr.platform_wallet ||
         res.headers.get('X-Payment-Platform-Wallet') ||
@@ -232,6 +264,7 @@ export async function requestX402Challenge(tool, mint, extra = {}) {
         res.headers.get('X-Payment-Split') ||
         `95% Seller ($${sellerAmount.toFixed(4)}) / 5% payKA ($${platformAmount.toFixed(4)})`,
       'X-Payment-Challenge-Id': pr.challenge_id || res.headers.get('X-Payment-Challenge-Id') || '',
+      'X-Payment-Reference': pr.reference || res.headers.get('X-Payment-Reference') || '',
     },
     body: {
       error: 'payment_required',
@@ -241,12 +274,14 @@ export async function requestX402Challenge(tool, mint, extra = {}) {
       price_usdc: price,
       seller_payout_usdc: sellerAmount,
       payka_fee_usdc: platformAmount,
-      seller_wallet: pr.recipient || tool.sellerWallet,
+      seller_wallet: pr.recipient || tool.payoutWallet || tool.sellerWallet,
       platform_wallet:
         pr.platform_wallet ||
         res.headers.get('X-Payment-Platform-Wallet') ||
         PAYMENT_CONFIG.PLATFORM_WALLET,
       usdc_mint: pr.usdc_mint || PAYMENT_CONFIG.USDC_MINT,
+      reference: pr.reference || res.headers.get('X-Payment-Reference') || '',
+      challenge_id: pr.challenge_id || res.headers.get('X-Payment-Challenge-Id') || '',
     },
   };
 }
@@ -276,11 +311,14 @@ export async function settleX402Payment(challenge, buyerWallet) {
       amountUsdc: challenge.body.price_usdc,
       sellerUsdc: challenge.body.seller_payout_usdc,
       platformUsdc: challenge.body.payka_fee_usdc,
+      referenceKey: challenge.reference || challenge.body.reference || '',
       network: challenge.body.network || state.workerSolanaNetwork || 'solana',
     });
 
     return {
       endpointUrl: challenge.endpointUrl,
+      challengeId: challenge.challengeId,
+      reference: challenge.reference || challenge.body.reference || '',
       paymentSignature: txResult.signature,
       signature: txResult.signature,
       shortSignature: txResult.shortSignature,

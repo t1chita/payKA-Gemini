@@ -1,34 +1,34 @@
 /**
- * payKA — Dynamic Solana Actions / Blinks & X (Twitter) Share Card Engine
+ * payKA — Production Solana Actions / Blinks, Solana Pay Wire Tx & X Share Card Engine
  *
- * Implements:
- *  - GET  /actions.json          -> Solana Blinks discovery rules (/api/actions/** and /blink/**)
- *  - GET  /api/actions/:slug     -> Dynamic Solana Action metadata (all 6 built-ins + KV plugins, HTTPS PNG icon)
- *  - POST /api/actions/:slug     -> Live grounded CoinGecko Pro report + x402 Blink transaction payload
- *  - GET  /blink/:slug           -> X (Twitter) Large Image Card + OpenGraph landing page with 1-click launch
+ * Security & Spec Guarantees (Closes P0-4 & Powers P0-7 Mobile/Telegram Checkout):
+ *  - GET  /actions.json          -> Blinks discovery rules (/api/actions/** and /blink/*)
+ *  - GET  /api/actions/:slug     -> Solana Actions v2.2 metadata (real HTTPS PNG icons, neutral gate icon)
+ *  - POST /api/actions/:slug     -> NEVER leaks unpaid CoinGecko reports; builds & returns a REAL
+ *                                   signable Solana SPL USDC 95/5 TransferChecked wire transaction
+ *                                   bound to a server-stored challenge reference key!
+ *  - GET  /blink/:slug           -> X (Twitter) Large Image Card & OpenGraph landing page
  */
 
 import {
-  GroundedReportResponse,
-  getRugCheckReport,
-  getWhyMovedReport,
-  getSwapGuardReport,
-  getNewPoolScoutReport,
-  getDaoTreasuryAuditReport,
-  getWhaleFlowReport,
-  isValidSolanaMint,
-} from './coingecko';
-import {
   PaykaPluginRecord,
   getPluginBySlug,
-  runCustomPluginReport,
 } from './plugins';
 import {
   WorkerEnv,
   CORS_HEADERS,
   DEFAULT_SELLER_WALLET,
   shortAddress,
+  getExpectedUsdcMint,
+  fetchSolanaRpcWithFallback,
+  createAndStoreChallenge,
+  loadStoredChallenge,
 } from './solana402';
+import {
+  isValidSolanaPublicKey,
+  deriveAssociatedTokenAddress,
+  buildSplitUsdcWireTransaction,
+} from './solanaTx';
 
 const SOLANA_MAINNET_CAIP2 = 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp';
 const DEFAULT_BONK_MINT = 'DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263';
@@ -61,10 +61,10 @@ function selectBlinkVisualFile(plugin: PaykaPluginRecord | null): string {
   if (!plugin) return '03_http402_gate.png';
   if (plugin.id === 'whale-flow-snapshot') return '07_tool_whale_flow.png';
   if (plugin.id === 'new-pool-scout') return '08_tool_new_pools.png';
-  if (plugin.id === 'swap-price-guard') return '09_tool_swap_safe.png';
+  if (plugin.id === 'swap-price-guard') return '03_http402_gate.png';
   if (plugin.id === 'spike-explainer') return '11_tool_why_moved.png';
   if (plugin.id === 'dao-treasury-audit') return '12_tool_dao_treasury.png';
-  if (plugin.id === 'rug-check') return '04_verdict_low_risk.png';
+  if (plugin.id === 'rug-check') return '03_http402_gate.png';
   return '14_seller_studio_blink.png';
 }
 
@@ -76,28 +76,8 @@ async function resolveActionPlugin(
   return getPluginBySlug(normalized, env);
 }
 
-async function runBlinkReport(
-  plugin: PaykaPluginRecord | null,
-  mint: string,
-  quotePrice: number | null,
-  env: WorkerEnv
-): Promise<GroundedReportResponse> {
-  if (!plugin || plugin.id === 'rug-check') {
-    return getRugCheckReport(mint, env);
-  }
-  if (!plugin.isCustomSellerTool) {
-    if (plugin.id === 'spike-explainer') return getWhyMovedReport(mint, env);
-    if (plugin.id === 'swap-price-guard') return getSwapGuardReport(mint, quotePrice, env);
-    if (plugin.id === 'new-pool-scout') return getNewPoolScoutReport(mint, env);
-    if (plugin.id === 'dao-treasury-audit') return getDaoTreasuryAuditReport(mint, env);
-    if (plugin.id === 'whale-flow-snapshot') return getWhaleFlowReport(mint, env);
-    return getRugCheckReport(mint, env);
-  }
-  return runCustomPluginReport(plugin, mint, env);
-}
-
 /**
- * GET /actions.json — Solana Blinks discovery rules (supports both /api/actions/** and /blink/**)
+ * GET /actions.json — Solana Blinks discovery rules (supports both /api/actions/** and /blink/*)
  */
 export function handleActionsJson(): Response {
   return actionsJson({
@@ -115,7 +95,7 @@ export function handleActionsJson(): Response {
 }
 
 /**
- * GET /api/actions/:slug — Dynamic Blink Action Metadata (all 6 built-ins + KV custom plugins)
+ * GET /api/actions/:slug — Dynamic Blink & Solana Pay Transaction-Request Metadata
  */
 export async function handleGetAction(
   slug: string,
@@ -124,6 +104,8 @@ export async function handleGetAction(
 ): Promise<Response> {
   const url = new URL(request.url);
   const baseOrigin = (env.PUBLIC_BASE_URL || url.origin).replace(/\/+$/, '');
+  const challengeParam = (url.searchParams.get('challengeId') || '').trim();
+  const mintParam = (url.searchParams.get('mint') || '').trim();
   const plugin = await resolveActionPlugin(slug, env);
 
   if (!plugin) {
@@ -141,43 +123,57 @@ export async function handleGetAction(
   const iconUrl = `${baseOrigin}/assets/tg/${selectBlinkVisualFile(plugin)}`;
   const description = `${plugin.description} Non-custodial x402 split: 95% direct to ${shortAddress(sellerWallet)}, 5% payKA.`;
 
+  const extraQuery = challengeParam ? `&challengeId=${encodeURIComponent(challengeParam)}` : '';
+
+  const actionsList: Array<Record<string, unknown>> = [];
+  if (mintParam && isValidSolanaPublicKey(mintParam)) {
+    actionsList.push({
+      type: 'transaction',
+      label: `Pay $${priceUsdc.toFixed(2)} USDC & Unlock`,
+      href: `${baseOrigin}/api/actions/${encodeURIComponent(actionSlug)}?mint=${encodeURIComponent(mintParam)}${extraQuery}`,
+    });
+  } else {
+    actionsList.push(
+      {
+        type: 'transaction',
+        label: `Audit BONK ($${priceUsdc.toFixed(2)})`,
+        href: `${baseOrigin}/api/actions/${encodeURIComponent(actionSlug)}?mint=${DEFAULT_BONK_MINT}${extraQuery}`,
+      },
+      {
+        type: 'transaction',
+        label: `Audit JUP ($${priceUsdc.toFixed(2)})`,
+        href: `${baseOrigin}/api/actions/${encodeURIComponent(actionSlug)}?mint=${DEFAULT_JUP_MINT}${extraQuery}`,
+      },
+      {
+        type: 'transaction',
+        label: `Run Custom Mint ($${priceUsdc.toFixed(2)})`,
+        href: `${baseOrigin}/api/actions/${encodeURIComponent(actionSlug)}?mint={mint}${extraQuery}`,
+        parameters: [
+          {
+            name: 'mint',
+            label: 'Paste Solana SPL Token Mint Address',
+            required: true,
+          },
+        ],
+      }
+    );
+  }
+
   return actionsJson({
     type: 'action',
     icon: iconUrl,
     title: `payKA — ${title} ($${priceUsdc.toFixed(2)} USDC)`,
     description,
-    label: `Pay $${priceUsdc.toFixed(2)} USDC & Run`,
+    label: `Pay $${priceUsdc.toFixed(2)} USDC`,
     links: {
-      actions: [
-        {
-          type: 'transaction',
-          label: `Audit BONK ($${priceUsdc.toFixed(2)})`,
-          href: `${baseOrigin}/api/actions/${encodeURIComponent(actionSlug)}?mint=${DEFAULT_BONK_MINT}`,
-        },
-        {
-          type: 'transaction',
-          label: `Audit JUP ($${priceUsdc.toFixed(2)})`,
-          href: `${baseOrigin}/api/actions/${encodeURIComponent(actionSlug)}?mint=${DEFAULT_JUP_MINT}`,
-        },
-        {
-          type: 'transaction',
-          label: `Run Custom Mint ($${priceUsdc.toFixed(2)})`,
-          href: `${baseOrigin}/api/actions/${encodeURIComponent(actionSlug)}?mint={mint}`,
-          parameters: [
-            {
-              name: 'mint',
-              label: 'Paste Solana SPL Token Mint Address',
-              required: true,
-            },
-          ],
-        },
-      ],
+      actions: actionsList,
     },
   });
 }
 
 /**
- * POST /api/actions/:slug — Builds grounded Blink response across all 6 tools & KV plugins
+ * POST /api/actions/:slug — Compiles a REAL signable Solana SPL USDC 95/5 wire transaction
+ * bound to a server-stored challenge reference key. NEVER returns unpaid CoinGecko data (P0-4).
  */
 export async function handlePostAction(
   slug: string,
@@ -185,9 +181,9 @@ export async function handlePostAction(
   env: WorkerEnv
 ): Promise<Response> {
   const url = new URL(request.url);
+  const baseOrigin = (env.PUBLIC_BASE_URL || url.origin).replace(/\/+$/, '');
   const mint = (url.searchParams.get('mint') || DEFAULT_BONK_MINT).trim();
-  const quoteParam = url.searchParams.get('quotePrice');
-  const quoteNum = quoteParam !== null && quoteParam !== '' ? Number(quoteParam) : null;
+  const challengeIdParam = (url.searchParams.get('challengeId') || '').trim();
   const plugin = await resolveActionPlugin(slug, env);
 
   if (!plugin) {
@@ -198,15 +194,22 @@ export async function handlePostAction(
     return actionsJson({ error: `Solana Action "${plugin.title}" is paused by its creator.` }, 503);
   }
 
-  if (!isValidSolanaMint(mint)) {
+  if (!isValidSolanaPublicKey(mint)) {
     return actionsJson(
-      { error: `Invalid Solana token mint "${mint}". Expected 32-44 Base58 characters.` },
+      { error: `Invalid Solana token mint "${mint}". Expected a valid 32-byte Base58 public key.` },
       400
     );
   }
 
-  const priceUsdc = plugin.priceUsdc;
-  const sellerWallet = plugin.payoutWallet || env.PAYKA_TREASURY_WALLET || DEFAULT_SELLER_WALLET;
+  const treasuryWallet = (env.PAYKA_TREASURY_WALLET || DEFAULT_SELLER_WALLET).trim();
+  const sellerWallet = (plugin.isCustomSellerTool ? plugin.payoutWallet : treasuryWallet).trim();
+
+  if (!isValidSolanaPublicKey(sellerWallet) || !isValidSolanaPublicKey(treasuryWallet)) {
+    return actionsJson(
+      { error: 'Plugin payout wallet is misconfigured and cannot receive Solana USDC.' },
+      500
+    );
+  }
 
   let body: { account?: string } = {};
   try {
@@ -216,67 +219,136 @@ export async function handlePostAction(
   }
 
   const account = (body.account || '').trim();
-  if (!account || !/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(account)) {
+  if (!isValidSolanaPublicKey(account)) {
     return actionsJson(
       { error: 'Invalid or missing Solana "account" public key in POST body.' },
       400
     );
   }
 
-  try {
-    const report = await runBlinkReport(plugin, mint, quoteNum, env);
+  // Bind transaction to an existing valid challenge (from Mini App / Telegram) or issue a new one
+  const resource = `/api/v1/run/${plugin.slug}?mint=${mint}`;
+  let storedChallenge = challengeIdParam ? await loadStoredChallenge(challengeIdParam, env) : null;
+  if (
+    !storedChallenge ||
+    Date.now() > Date.parse(storedChallenge.expires_at) ||
+    storedChallenge.recipient !== sellerWallet
+  ) {
+    storedChallenge = await createAndStoreChallenge({
+      amountUsdc: plugin.priceUsdc,
+      recipient: sellerWallet,
+      resource,
+      env,
+    });
+  }
 
-    const memoPayload = JSON.stringify({
-      protocol: 'payka-x402-blink',
-      plugin_slug: plugin.slug,
+  const usdcMint = getExpectedUsdcMint(env);
+  const sameRecipient = sellerWallet === treasuryWallet;
+
+  try {
+    const [sellerAta, platformAta] = await Promise.all([
+      deriveAssociatedTokenAddress(sellerWallet, usdcMint),
+      deriveAssociatedTokenAddress(treasuryWallet, usdcMint),
+    ]);
+
+    const [bhRes, sellerAtaRes, platformAtaRes] = await Promise.all([
+      fetchSolanaRpcWithFallback(env, {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'getLatestBlockhash',
+        params: [{ commitment: 'confirmed' }],
+      }),
+      fetchSolanaRpcWithFallback(env, {
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'getAccountInfo',
+        params: [sellerAta, { encoding: 'base64' }],
+      }),
+      sameRecipient
+        ? Promise.resolve(null)
+        : fetchSolanaRpcWithFallback(env, {
+            jsonrpc: '2.0',
+            id: 3,
+            method: 'getAccountInfo',
+            params: [platformAta, { encoding: 'base64' }],
+          }),
+    ]);
+
+    if (!bhRes.ok) {
+      return actionsJson(
+        { error: `Failed to fetch Solana blockhash (HTTP ${bhRes.status}).` },
+        502
+      );
+    }
+
+    const bhJson = (await bhRes.json()) as { result?: { value?: { blockhash?: string } } };
+    const recentBlockhash = bhJson.result?.value?.blockhash;
+    if (!recentBlockhash) {
+      return actionsJson({ error: 'Solana RPC returned no recent blockhash.' }, 502);
+    }
+
+    let createSellerAta = false;
+    if (sellerAtaRes.ok) {
+      const info = (await sellerAtaRes.json()) as { result?: { value?: unknown } };
+      createSellerAta = !info.result?.value;
+    }
+
+    let createPlatformAta = false;
+    if (!sameRecipient && platformAtaRes && platformAtaRes.ok) {
+      const info = (await platformAtaRes.json()) as { result?: { value?: unknown } };
+      createPlatformAta = !info.result?.value;
+    }
+
+    const compiled = await buildSplitUsdcWireTransaction({
       payer: account,
-      recipient_95pct: sellerWallet,
-      amount_usdc: priceUsdc,
-      mint: report.token.mint,
-      symbol: report.token.symbol,
-      safety_score: report.safety_score,
-      fetched_at: report.fetched_at,
+      usdcMint,
+      sellerWallet,
+      platformWallet: treasuryWallet,
+      amountUsdc: plugin.priceUsdc,
+      recentBlockhash,
+      referenceKey: storedChallenge.reference,
+      createSellerAta,
+      createPlatformAta,
     });
 
-    const bytes = new TextEncoder().encode(memoPayload);
-    let binary = '';
-    for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
-    const serializedIntent = btoa(binary);
+    const unlockUrl = `${baseOrigin}/?tool=${encodeURIComponent(plugin.slug)}&mint=${encodeURIComponent(mint)}&challengeId=${encodeURIComponent(storedChallenge.challenge_id)}`;
+    const iconUrl = `${baseOrigin}/assets/tg/${selectBlinkVisualFile(plugin)}`;
 
     return actionsJson({
       type: 'transaction',
-      transaction: serializedIntent,
-      message: `${report.token.symbol} (${report.safety_score}/100 ${report.risk_label}) · Liquidity: ${report.token.liquidity_display} · Top 10: ${report.token.top_10_display} · Grounded via ${report.provider}`,
-      payka_preview: {
-        plugin: plugin.title,
-        safety_score: report.safety_score,
-        risk_label: report.risk_label,
-        token: report.token,
-        non_custodial_split: {
-          seller_wallet: sellerWallet,
-          seller_usdc: Number((priceUsdc * 0.95).toFixed(4)),
-          payka_fee_usdc: Number((priceUsdc * 0.05).toFixed(4)),
+      transaction: compiled.transactionBase64,
+      message: `Sign $${plugin.priceUsdc.toFixed(2)} USDC (95% Seller / 5% payKA) to unlock ${plugin.title}. Challenge: ${storedChallenge.challenge_id}.`,
+      links: {
+        next: {
+          type: 'inline',
+          action: {
+            type: 'completed',
+            icon: iconUrl,
+            title: `${plugin.title} — Payment Signed`,
+            description: `Open ${unlockUrl} (or tap Check Payment Status in payKA Telegram Bot) to retrieve your verified live CoinGecko report.`,
+            label: 'Payment Bound to Challenge',
+          },
         },
-        citations: report.citations,
+      },
+      payka_challenge: {
+        challenge_id: storedChallenge.challenge_id,
+        reference: storedChallenge.reference,
+        expires_at: storedChallenge.expires_at,
+        unlock_url: unlockUrl,
       },
     });
   } catch (err) {
     return actionsJson(
       {
-        error: err instanceof Error ? err.message : 'Failed to build Solana Blink report.',
+        error: err instanceof Error ? err.message : 'Failed to build Solana SPL wire transaction.',
       },
-      400
+      502
     );
   }
 }
 
 /**
  * GET /blink/:slug — X (Twitter) Large Image Card & OpenGraph Share Landing Page
- *
- * When pasted on X:
- *  - Blink-enabled wallets (Phantom, Backpack, Solflare) unfurl /api/actions/:slug interactively via /actions.json.
- *  - Standard X web/mobile feeds crawl the OpenGraph + Twitter Summary Large Image tags and display payKA's
- *    sketchbook visual card, linking cleanly to this landing page with 1-click checkout.
  */
 export async function handleBlinkSharePage(
   slug: string,
@@ -286,7 +358,7 @@ export async function handleBlinkSharePage(
   const url = new URL(request.url);
   const baseOrigin = (env.PUBLIC_BASE_URL || url.origin).replace(/\/+$/, '');
   const mintParam = (url.searchParams.get('mint') || '').trim();
-  const validMint = isValidSolanaMint(mintParam) ? mintParam : '';
+  const validMint = isValidSolanaPublicKey(mintParam) ? mintParam : '';
   const plugin = await resolveActionPlugin(slug, env);
 
   if (!plugin) {
@@ -329,7 +401,6 @@ export async function handleBlinkSharePage(
   <title>${escapeHtml(ogTitle)}</title>
   <meta name="description" content="${escapeHtml(ogDescription)}" />
 
-  <!-- OpenGraph / X (Twitter) Summary Large Image Card -->
   <meta property="og:type" content="website" />
   <meta property="og:site_name" content="payKA" />
   <meta property="og:title" content="${escapeHtml(ogTitle)}" />
@@ -377,108 +448,21 @@ export async function handleBlinkSharePage(
       height: auto;
       border-bottom: 2px solid #1A1A1A;
     }
-    .content {
-      padding: 26px 28px 28px;
-    }
-    .meta-row {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      justify-content: space-between;
-      gap: 10px;
-      margin-bottom: 12px;
-    }
-    .pill {
-      font-family: 'JetBrains Mono', monospace;
-      font-size: 12px;
-      font-weight: 700;
-      padding: 4px 10px;
-      border: 1.5px solid #1A1A1A;
-      border-radius: 999px;
-      background: #FFF3B0;
-    }
-    .pill-mint {
-      background: #D8F8E8;
-      color: #0D9488;
-    }
-    h1 {
-      font-family: 'Patrick Hand', cursive;
-      font-size: 38px;
-      line-height: 1.1;
-      margin: 0 0 10px;
-    }
-    p {
-      margin: 0 0 16px;
-      color: #3F3F46;
-      line-height: 1.55;
-      font-size: 15px;
-    }
-    .split-box {
-      background: #FAF8F5;
-      border: 1.5px solid #1A1A1A;
-      border-radius: 8px;
-      padding: 12px 14px;
-      font-family: 'JetBrains Mono', monospace;
-      font-size: 12.5px;
-      margin-bottom: 18px;
-      display: grid;
-      gap: 5px;
-    }
-    .endpoints {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 6px;
-      margin-bottom: 20px;
-    }
-    .ep {
-      font-family: 'JetBrains Mono', monospace;
-      font-size: 11px;
-      padding: 3px 8px;
-      background: #F3EFE8;
-      border: 1px solid #1A1A1A;
-      border-radius: 5px;
-    }
-    .actions {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 10px;
-    }
-    .btn {
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      text-decoration: none;
-      font-weight: 700;
-      font-size: 14px;
-      padding: 11px 18px;
-      border: 2px solid #1A1A1A;
-      border-radius: 8px;
-      box-shadow: 3px 3px 0px #1A1A1A;
-      color: #1A1A1A;
-      background: #FFFFFF;
-      transition: transform 90ms ease, box-shadow 90ms ease;
-    }
-    .btn:active {
-      transform: translate(2px, 2px);
-      box-shadow: none;
-    }
+    .content { padding: 26px 28px 28px; }
+    .meta-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 12px; }
+    .pill { font-family: 'JetBrains Mono', monospace; font-size: 12px; font-weight: 700; padding: 4px 10px; border: 1.5px solid #1A1A1A; border-radius: 999px; background: #FFF3B0; }
+    .pill-mint { background: #D8F8E8; color: #0D9488; }
+    h1 { font-family: 'Patrick Hand', cursive; font-size: 38px; line-height: 1.1; margin: 0 0 10px; }
+    p { margin: 0 0 16px; color: #3F3F46; line-height: 1.55; font-size: 15px; }
+    .split-box { background: #FAF8F5; border: 1.5px solid #1A1A1A; border-radius: 8px; padding: 12px 14px; font-family: 'JetBrains Mono', monospace; font-size: 12.5px; margin-bottom: 18px; display: grid; gap: 5px; word-break: break-all; }
+    .endpoints { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 20px; }
+    .ep { font-family: 'JetBrains Mono', monospace; font-size: 11px; padding: 3px 8px; background: #F3EFE8; border: 1px solid #1A1A1A; border-radius: 5px; }
+    .actions { display: flex; flex-wrap: wrap; gap: 10px; }
+    .btn { display: inline-flex; align-items: center; justify-content: center; text-decoration: none; font-weight: 700; font-size: 14px; padding: 11px 18px; border: 2px solid #1A1A1A; border-radius: 8px; box-shadow: 3px 3px 0px #1A1A1A; color: #1A1A1A; background: #FFFFFF; }
     .btn-mint { background: #D8F8E8; }
     .btn-gold { background: #FFF3B0; }
     .btn-ink { background: #1A1A1A; color: #FFFFFF; }
-    .foot {
-      margin-top: 18px;
-      padding-top: 12px;
-      border-top: 1.5px dashed rgba(26, 26, 26, 0.2);
-      font-size: 12px;
-      color: #52525B;
-      display: flex;
-      flex-wrap: wrap;
-      justify-content: space-between;
-      gap: 8px;
-    }
-    code {
-      font-family: 'JetBrains Mono', monospace;
-    }
+    .foot { margin-top: 18px; padding-top: 12px; border-top: 1.5px dashed rgba(26, 26, 26, 0.2); font-size: 12px; color: #52525B; display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; }
   </style>
 </head>
 <body>

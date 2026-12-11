@@ -334,23 +334,61 @@ function buildCreateAtaIdempotentIx(web3, payerPk, ataPk, ownerPk, mintPk) {
   });
 }
 
-function buildTransferCheckedIx(web3, sourceAta, mintPk, destAta, ownerPk, atomicAmount) {
+function buildTransferCheckedIx(web3, sourceAta, mintPk, destAta, ownerPk, atomicAmount, referenceKey) {
   const tokenProgramId = new web3.PublicKey(TOKEN_PROGRAM_ADDR);
+  const keys = [
+    { pubkey: sourceAta, isSigner: false, isWritable: true },
+    { pubkey: mintPk, isSigner: false, isWritable: false },
+    { pubkey: destAta, isSigner: false, isWritable: true },
+    { pubkey: ownerPk, isSigner: true, isWritable: false },
+  ];
+  // P0-3: Attach server-issued Solana Pay challenge reference key as read-only AccountMeta
+  if (referenceKey) {
+    keys.push({ pubkey: new web3.PublicKey(referenceKey), isSigner: false, isWritable: false });
+  }
   return new web3.TransactionInstruction({
     programId: tokenProgramId,
-    keys: [
-      { pubkey: sourceAta, isSigner: false, isWritable: true },
-      { pubkey: mintPk, isSigner: false, isWritable: false },
-      { pubkey: destAta, isSigner: false, isWritable: true },
-      { pubkey: ownerPk, isSigner: true, isWritable: false },
-    ],
+    keys,
     data: encodeTransferCheckedData(atomicAmount, USDC_DECIMALS),
   });
 }
 
 /**
+ * Signs an arbitrary UTF-8 message with the connected Solana wallet (Ed25519) for owner-authenticated
+ * Seller Studio operations such as PATCH /api/v1/plugins/:slug (P0-2).
+ */
+export async function signPlainMessage(message) {
+  if (!activeSession) {
+    throw new Error('Connect your Solana creator wallet first to sign this action.');
+  }
+  const msgBytes = new TextEncoder().encode(message);
+
+  if (activeSession.kind === 'standard') {
+    const feat = activeSession.provider.features?.['solana:signMessage'];
+    if (!feat?.signMessage) {
+      throw new Error(`${activeSession.name} does not support message signing.`);
+    }
+    const res = await feat.signMessage({
+      account: activeSession.account,
+      message: msgBytes,
+    });
+    const sig = res?.[0]?.signature;
+    if (!sig) throw new Error('Wallet returned no message signature.');
+    return typeof sig === 'string' ? sig : bytesToBase58(new Uint8Array(sig));
+  }
+
+  if (typeof activeSession.provider.signMessage === 'function') {
+    const res = await activeSession.provider.signMessage(msgBytes, 'utf8');
+    const sigBytes = res?.signature ? new Uint8Array(res.signature) : new Uint8Array(res);
+    return bytesToBase58(sigBytes);
+  }
+
+  throw new Error(`${activeSession.name} does not expose signMessage.`);
+}
+
+/**
  * Builds, signs, sends, and confirms a real 2-instruction atomic SPL USDC transfer
- * (95% direct to seller wallet + 5% to payKA treasury) via the connected Solana wallet.
+ * (95% direct to seller wallet + 5% to payKA treasury) bound to `referenceKey` (P0-3).
  */
 export async function signAndSendSplitUsdcTransfer({
   workerBaseUrl,
@@ -360,6 +398,7 @@ export async function signAndSendSplitUsdcTransfer({
   amountUsdc,
   sellerUsdc,
   platformUsdc,
+  referenceKey = '',
   network = 'solana',
 }) {
   if (!activeSession) {
@@ -413,12 +452,16 @@ export async function signAndSendSplitUsdcTransfer({
 
   const totalAtomic = BigInt(Math.round(Number(amountUsdc) * 10 ** USDC_DECIMALS));
   if (sameRecipient) {
-    tx.add(buildTransferCheckedIx(web3, buyerAta, mintPk, sellerAta, payerPk, totalAtomic));
+    tx.add(
+      buildTransferCheckedIx(web3, buyerAta, mintPk, sellerAta, payerPk, totalAtomic, referenceKey)
+    );
   } else {
     const sellerAtomic = BigInt(Math.round(Number(sellerUsdc) * 10 ** USDC_DECIMALS));
     const platformAtomic = totalAtomic - sellerAtomic;
-    // Instruction 1: 95% direct to Seller USDC ATA
-    tx.add(buildTransferCheckedIx(web3, buyerAta, mintPk, sellerAta, payerPk, sellerAtomic));
+    // Instruction 1: 95% direct to Seller USDC ATA (with Solana Pay challenge reference key)
+    tx.add(
+      buildTransferCheckedIx(web3, buyerAta, mintPk, sellerAta, payerPk, sellerAtomic, referenceKey)
+    );
     // Instruction 2: 5% atomic protocol fee to payKA Treasury USDC ATA
     if (platformAtomic > 0n) {
       tx.add(buildTransferCheckedIx(web3, buyerAta, mintPk, platformAta, payerPk, platformAtomic));

@@ -10,6 +10,7 @@ import {
   getRemainingDailyCap,
   toggleSound,
   setWorkerStatus,
+  setTelegramContext,
   mergeRemotePlugins,
   findToolBySlugOrId,
 } from './store.js';
@@ -275,6 +276,18 @@ function bootstrap() {
   const deepView = params.get('view');
   const deepTool = params.get('tool');
   const deepMint = params.get('mint');
+  const deepChallengeId = params.get('challengeId') || '';
+  const deepChat = params.get('chat') ? Number(params.get('chat')) : null;
+  const deepDeliverToken = params.get('tkt') || '';
+
+  if (isTelegramContext || deepChallengeId || deepChat) {
+    setTelegramContext({
+      isTelegram: isTelegramContext,
+      chatId: Number.isFinite(deepChat) ? deepChat : null,
+      challengeId: deepChallengeId || null,
+      deliverToken: deepDeliverToken || null,
+    });
+  }
 
   if (isTelegramContext) {
     document.body.classList.add('tg-mini-app');

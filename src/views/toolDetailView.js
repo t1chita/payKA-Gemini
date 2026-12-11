@@ -19,6 +19,8 @@ import {
   evaluateGuardrails,
   requestX402Challenge,
   settleX402Payment,
+  checkChallengeStatus,
+  deliverTelegramReport,
   buildHttpTrace,
 } from '../services/paymentService.js';
 import {
@@ -57,10 +59,14 @@ let loadingStep = 1;
 let currentReport = null;
 let currentSettlement = null;
 let mintValidationError = '';
+let mobilePayChallenge = null; // { challengeId, reference, endpointUrl, actionUrl, dialToUrl, solanaPayUri }
+let mobilePayStatusMsg = '';
 
 export function initToolDetailState({ mint, report, settlement, autoApprovedOnce }) {
   if (mint) currentMintValue = mint;
   mintValidationError = '';
+  mobilePayChallenge = null;
+  mobilePayStatusMsg = '';
   if (report) {
     currentReport = report;
     currentSettlement = settlement || report.liveReceipt || null;
@@ -310,6 +316,20 @@ export function renderToolDetailView(container, navigate, options = {}, goBack =
         `HTTP 200 OK · Live ${report.token.symbol} report unlocked (${report.groundedProvider})`,
         'mint'
       );
+
+      // P0-7: If opened from Telegram Mini App with signed delivery token, relay confirmation to chat
+      const tgCtx = getState().telegramContext;
+      if (tgCtx?.chatId && tgCtx?.deliverToken && settlement?.paymentSignature) {
+        deliverTelegramReport({
+          chatId: tgCtx.chatId,
+          challengeId: tgCtx.challengeId || settlement.challengeId || '',
+          deliverToken: tgCtx.deliverToken,
+          slug: tool.slug,
+          mint: checkMint.mint,
+          signature: settlement.paymentSignature,
+        }).catch(() => {});
+      }
+
       renderToolDetailView(container, navigate);
     } catch (err) {
       detailPhase = 'locked';
@@ -339,6 +359,126 @@ export function renderToolDetailView(container, navigate, options = {}, goBack =
         return;
       }
       runUnlockPipeline();
+    });
+  }
+
+  // P0-7: Mobile & Telegram Solana Pay Transaction-Request Checkout (works with zero desktop extensions)
+  const startMobilePayBtn = container.querySelector('#detail-mobile-pay-btn');
+  if (startMobilePayBtn) {
+    startMobilePayBtn.addEventListener('click', async () => {
+      playClick();
+      const checkMint = resolveMintInput(currentMintValue);
+      if (!checkMint.ok) {
+        mintValidationError = checkMint.error;
+        playGuardrailAlert();
+        showToast(checkMint.error, 'coral');
+        renderToolDetailView(container, navigate);
+        return;
+      }
+
+      try {
+        const extraParams =
+          tool.id === 'swap-price-guard' && currentQuotePriceValue
+            ? { quotePrice: currentQuotePriceValue }
+            : {};
+        const challenge = await requestX402Challenge(tool, checkMint.mint, extraParams);
+        const baseOrigin = (getState().workerBaseUrl || window.location.origin).replace(/\/+$/, '');
+        const tgCtx = getState().telegramContext;
+        const activeChallengeId = tgCtx?.challengeId || challenge.challengeId;
+        const actionHttps = `${baseOrigin}/api/actions/${encodeURIComponent(tool.slug)}?mint=${encodeURIComponent(checkMint.mint)}&challengeId=${encodeURIComponent(activeChallengeId)}`;
+        const actionUri = `solana-action:${actionHttps}`;
+        mobilePayChallenge = {
+          challenge,
+          challengeId: activeChallengeId,
+          reference: challenge.reference,
+          mint: checkMint.mint,
+          extraParams,
+          dialToUrl: `https://dial.to/?action=${encodeURIComponent(actionUri)}`,
+          solanaPayUri: `solana:${encodeURIComponent(actionHttps)}`,
+        };
+        mobilePayStatusMsg = `Challenge ${activeChallengeId} created. Approve in Phantom/Solflare Mobile, then tap Verify Onchain & Unlock.`;
+        renderToolDetailView(container, navigate);
+      } catch (err) {
+        playGuardrailAlert();
+        showToast(err.message || 'Could not initialize Solana Pay checkout.', 'coral');
+      }
+    });
+  }
+
+  const verifyMobilePayBtn = container.querySelector('#detail-verify-mobile-pay');
+  if (verifyMobilePayBtn && mobilePayChallenge) {
+    verifyMobilePayBtn.addEventListener('click', async () => {
+      playClick();
+      verifyMobilePayBtn.textContent = 'Checking Solana RPC...';
+      try {
+        const status = await checkChallengeStatus(mobilePayChallenge.challengeId);
+        if (!status.paid || !status.signature) {
+          mobilePayStatusMsg =
+            'No confirmed transfer detected yet for this challenge reference key. Finish signing in your mobile wallet and retry.';
+          playGuardrailAlert();
+          showToast(mobilePayStatusMsg, 'gold');
+          renderToolDetailView(container, navigate);
+          return;
+        }
+
+        const settlement = {
+          endpointUrl: mobilePayChallenge.challenge.endpointUrl,
+          challengeId: mobilePayChallenge.challengeId,
+          reference: mobilePayChallenge.reference,
+          paymentSignature: status.signature,
+          signature: status.signature,
+          shortSignature: `${status.signature.slice(0, 6)}...${status.signature.slice(-6)}`,
+          solscanUrl: `https://solscan.io/tx/${status.signature}`,
+          network: mobilePayChallenge.challenge.body.network || 'solana-mainnet',
+          mode: 'solana_rpc',
+          from: 'Mobile Wallet (Solana Pay)',
+          toSeller: mobilePayChallenge.challenge.body.seller_wallet,
+          toPlatform: mobilePayChallenge.challenge.body.platform_wallet,
+          amountUsdc: mobilePayChallenge.challenge.body.price_usdc,
+          sellerPayoutUsdc: mobilePayChallenge.challenge.body.seller_payout_usdc,
+          paykaFeeUsdc: mobilePayChallenge.challenge.body.payka_fee_usdc,
+          settledAt: new Date().toISOString(),
+          challengeMs: mobilePayChallenge.challenge.challengeMs || 0,
+          proofHeader: {
+            'PAYMENT-SIGNATURE': status.signature,
+            'X-Payment-Challenge-Id': mobilePayChallenge.challengeId,
+          },
+        };
+
+        const report = await fetchGroundedReport(
+          tool,
+          mobilePayChallenge.mint,
+          settlement,
+          mobilePayChallenge.extraParams
+        );
+        const trace = buildHttpTrace(mobilePayChallenge.challenge, settlement, report);
+        recordUnlock({ tool, report, settlement, trace });
+
+        const tgCtx = getState().telegramContext;
+        if (tgCtx?.chatId && tgCtx?.deliverToken) {
+          deliverTelegramReport({
+            chatId: tgCtx.chatId,
+            challengeId: tgCtx.challengeId || mobilePayChallenge.challengeId,
+            deliverToken: tgCtx.deliverToken,
+            slug: tool.slug,
+            mint: mobilePayChallenge.mint,
+            signature: status.signature,
+          }).catch(() => {});
+        }
+
+        currentReport = report;
+        currentSettlement = settlement;
+        mobilePayChallenge = null;
+        detailPhase = 'unlocked';
+        playUnlockSuccess();
+        showToast(`Verified onchain via reference key. Unlocked ${report.token.symbol} report.`, 'mint');
+        renderToolDetailView(container, navigate);
+      } catch (err) {
+        playGuardrailAlert();
+        mobilePayStatusMsg = err.message || 'Verification failed.';
+        showToast(mobilePayStatusMsg, 'coral');
+        renderToolDetailView(container, navigate);
+      }
     });
   }
 
@@ -594,14 +734,48 @@ function renderStageHtml(tool, guard, sellerPayout, platformFee) {
                 : ''
             }
 
-            <div class="flex-row flex-wrap">
+            <div class="flex-row flex-wrap" style="gap: 10px;">
               <wired-button id="detail-unlock-btn" class="btn-gold" elevation="2" style="font-size: 15px;">
                 Drop $${tool.priceUsdc.toFixed(2)} USDC &amp; Unlock Report
               </wired-button>
+              <wired-button id="detail-mobile-pay-btn" style="font-size: 13px;">
+                Pay on Mobile / Telegram (Solana Pay)
+              </wired-button>
               <span class="mono" style="font-size: 12px; color: var(--ink-muted);">
-                Wallet: ${escapeHtml(getState().wallet.address)} ($${getState().wallet.balanceUsdc.toFixed(2)} USDC)
+                ${
+                  getState().wallet.connectedReal
+                    ? `Wallet: ${escapeHtml(getState().wallet.address)} ($${Number(getState().wallet.realBalanceUsdc || 0).toFixed(2)} USDC)`
+                    : 'No desktop wallet connected'
+                }
               </span>
             </div>
+
+            ${
+              mobilePayChallenge
+                ? `
+              <div style="margin-top: 10px; padding: 14px; border: 2px solid var(--border-ink); border-radius: 8px; background: var(--bg-surface);" class="stack-sm">
+                <div class="flex-between flex-wrap">
+                  <strong class="mono" style="font-size: 12.5px;">Solana Pay Mobile &amp; Telegram Checkout</strong>
+                  <span class="badge badge-mint mono">${escapeHtml(mobilePayChallenge.challengeId)}</span>
+                </div>
+                <div style="font-size: 12.5px; color: var(--ink-muted);">
+                  ${escapeHtml(mobilePayStatusMsg)}
+                </div>
+                <div class="flex-row flex-wrap" style="gap: 8px; margin-top: 4px;">
+                  <a href="${escapeHtml(mobilePayChallenge.dialToUrl)}" target="_blank" rel="noopener noreferrer" style="text-decoration: none;">
+                    <wired-button class="btn-gold" style="font-size: 12px;">Open Phantom / Solflare (dial.to)</wired-button>
+                  </a>
+                  <a href="${escapeHtml(mobilePayChallenge.solanaPayUri)}" style="text-decoration: none;">
+                    <wired-button style="font-size: 12px;">Open Solana Pay Wallet</wired-button>
+                  </a>
+                  <wired-button id="detail-verify-mobile-pay" class="btn-mint" style="font-size: 12px;">
+                    Verify Onchain &amp; Unlock
+                  </wired-button>
+                </div>
+              </div>
+            `
+                : ''
+            }
           </div>
 
           <div class="split-breakdown-box">
@@ -619,7 +793,7 @@ function renderStageHtml(tool, guard, sellerPayout, platformFee) {
             <wired-divider style="margin: 10px 0;"></wired-divider>
             <div class="flex-between" style="font-size: 14px;">
               <strong>Direct Destination</strong>
-              <span class="mono" style="font-weight: 700;">${escapeHtml(tool.sellerWallet)}</span>
+              <span class="mono" style="font-weight: 700;">${escapeHtml(tool.sellerWallet || getState().workerTreasuryWalletShort)}</span>
             </div>
             <div style="font-size: 11.5px; color: var(--ink-muted); margin-top: 8px;">
               Settled directly on Solana mainnet — payKA never holds buyer or seller funds.

@@ -1,20 +1,28 @@
 /**
  * payKA — Hardened x402 (HTTP 402 Payment Required) Solana Gatekeeper & Verifier
  *
- * Security Guarantees (Phase 2 — Production Fail-Closed):
- *  1. Strict Fail-Closed SPL USDC Verification:
- *     - Rejects with HTTP 402 if the destination USDC token balance delta is missing or short.
- *     - Verifies BOTH the 95% seller USDC balance delta AND the 5% payKA treasury USDC delta
- *       within the same atomic Solana transaction (or 100% combined when seller === treasury).
- *  2. Stale Transaction Rejection:
- *     - Rejects confirmed transactions missing `blockTime` or older than 5 minutes (300s).
- *  3. Signature Replay Protection:
- *     - Persists every redeemed signature in Cloudflare KV (`used_sig:<sig>`, 7-day TTL)
- *       with an isolate-level memory fallback, rejecting any replayed signature with HTTP 402.
- *  4. Fail-Closed Demo Gate:
- *     - `demo_tx_*` signatures are REJECTED by default unless `ALLOW_DEMO_SIGNATURE === "true"`
- *       is explicitly configured (e.g., local `.dev.vars` development).
+ * Security Guarantees (P0-3, P0-5 & Phase 2 Production Fail-Closed):
+ *  1. Challenge-Bound Solana Pay Reference Keys (P0-3):
+ *     - Every HTTP 402 challenge generates a random 32-byte Solana Pay `reference` public key
+ *       and persists `challenge:<id> -> { reference, recipient, amount_usdc, resource, expires_at }`
+ *       in Cloudflare KV (TTL 300s).
+ *     - Verification requires a valid, unexpired `challengeId`, resource/recipient match,
+ *       AND presence of `challenge.reference` in the confirmed transaction's `accountKeys`,
+ *       preventing signature front-running or cross-buyer payment theft.
+ *  2. Two-Phase Redemption Commit (P0-5):
+ *     - `verifyPaymentSignature()` validates the transaction WITHOUT burning it prematurely.
+ *     - Callers invoke `commitRedemption()` ONLY after the live CoinGecko report succeeds,
+ *       so an invalid mint or upstream 502 never burns a buyer's payment.
+ *  3. Exact Integer SPL Base-Unit 95/5 Verification:
+ *     - Sums exact `BigInt` SPL USDC atomic base units (6 decimals) for BOTH the 95% seller
+ *       delta AND the 5% payKA treasury delta (or 100% combined when seller === treasury).
+ *  4. Freshness, Replay Lock & Fail-Closed Demo Gate:
+ *     - Rejects txs missing `blockTime` or older than 5 minutes (`300s`).
+ *     - Persists redeemed signatures in KV (`used_sig:<sig>`, 7-day TTL) + consumes `challenge:<id>`.
+ *     - Rejects `demo_tx_*` unless `ALLOW_DEMO_SIGNATURE === "true"`.
  */
+
+import { generateRandomReferenceKey, isValidSolanaPublicKey, USDC_DECIMALS } from './solanaTx';
 
 export interface WorkerEnv {
   COINGECKO_API_KEY?: string;
@@ -28,6 +36,17 @@ export interface WorkerEnv {
   ASSETS?: Fetcher;
 }
 
+export interface StoredChallenge {
+  challenge_id: string;
+  reference: string;
+  amount_usdc: number;
+  recipient: string;
+  platform_wallet: string;
+  resource: string;
+  created_at: string;
+  expires_at: string;
+}
+
 export interface PaymentChallengePayload {
   protocol: 'x402';
   version: '1.0';
@@ -38,6 +57,7 @@ export interface PaymentChallengePayload {
   amount_usdc: number;
   recipient: string;
   platform_wallet: string;
+  reference: string;
   split: {
     seller: string;
     platform: string;
@@ -58,6 +78,8 @@ export interface PaymentReceipt {
   network: string;
   currency: 'USDC';
   usdc_mint: string;
+  challenge_id: string;
+  reference?: string;
   signature: string;
   short_signature: string;
   amount_usdc: number;
@@ -84,19 +106,22 @@ export const FALLBACK_SOLANA_RPC_URLS = [
 ];
 export const DEFAULT_SELLER_WALLET = '7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU';
 export const MAX_TX_AGE_SECONDS = 300; // 5 minutes
+export const CHALLENGE_TTL_SECONDS = 300; // 5 minutes
 const USED_SIG_PREFIX = 'used_sig:';
+const CHALLENGE_PREFIX = 'challenge:';
 const USED_SIG_TTL_SECONDS = 60 * 60 * 24 * 7; // 7 days
 
-// Isolate-level replay fallback when KV isn't bound locally
+// Isolate-level fallbacks when KV isn't bound locally
 const memoryUsedSignatures = new Map<string, number>();
+const memoryChallenges = new Map<string, StoredChallenge>();
 
 export const CORS_HEADERS: Record<string, string> = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, POST, PATCH, OPTIONS',
   'Access-Control-Allow-Headers':
-    'Content-Type, Authorization, PAYMENT-SIGNATURE, X-Payment-Proof, X-Payment-Challenge-Id, X-Wallet-Spend-Cap, Accept',
+    'Content-Type, Authorization, PAYMENT-SIGNATURE, X-Payment-Proof, X-Payment-Challenge-Id, X-Payment-Reference, X-Wallet-Spend-Cap, Accept',
   'Access-Control-Expose-Headers':
-    'PAYMENT-REQUIRED, PAYMENT-RECEIPT, X-Payment-Required, X-Payment-Amount-USDC, X-Payment-Recipient, X-Payment-Platform-Wallet, X-Payment-Split, X-Payment-Challenge-Id, X-Payment-Verified, X-Data-Provider, X-Action-Version, X-Blockchain-Ids',
+    'PAYMENT-REQUIRED, PAYMENT-RECEIPT, X-Payment-Required, X-Payment-Amount-USDC, X-Payment-Recipient, X-Payment-Platform-Wallet, X-Payment-Split, X-Payment-Challenge-Id, X-Payment-Reference, X-Payment-Verified, X-Data-Provider, X-Action-Version, X-Blockchain-Ids',
 };
 
 export function jsonResponse(
@@ -132,17 +157,18 @@ export function getSolanaRpcUrl(env: WorkerEnv): string {
   return (env.SOLANA_RPC_URL || '').trim() || DEFAULT_SOLANA_RPC_URL;
 }
 
-/**
- * Calls the configured SOLANA_RPC_URL secret first, falling back cleanly across
- * public Mainnet RPCs if an unconfigured public endpoint returns 403/429.
- */
 export async function fetchSolanaRpcWithFallback(
   env: WorkerEnv,
   rpcPayload: Record<string, unknown>
 ): Promise<Response> {
   const configured = (env.SOLANA_RPC_URL || '').trim();
   const candidates = configured
-    ? [configured, ...(configured.toLowerCase().includes('devnet') ? [] : FALLBACK_SOLANA_RPC_URLS.filter((u) => u !== configured))]
+    ? [
+        configured,
+        ...(configured.toLowerCase().includes('devnet')
+          ? []
+          : FALLBACK_SOLANA_RPC_URLS.filter((u) => u !== configured)),
+      ]
     : FALLBACK_SOLANA_RPC_URLS;
 
   let lastRes: Response | null = null;
@@ -173,27 +199,143 @@ export function isDemoSignatureAllowed(env: WorkerEnv): boolean {
   return (env.ALLOW_DEMO_SIGNATURE ?? 'false').trim().toLowerCase() === 'true';
 }
 
+// ---------------------------------------------------------------------------
+// Server-Stored Challenge Persistence (P0-3)
+// ---------------------------------------------------------------------------
+
+export async function createAndStoreChallenge(params: {
+  amountUsdc: number;
+  recipient: string;
+  resource: string;
+  env: WorkerEnv;
+}): Promise<StoredChallenge> {
+  const treasuryWallet = (params.env.PAYKA_TREASURY_WALLET || DEFAULT_SELLER_WALLET).trim();
+  const now = new Date();
+  const expires = new Date(now.getTime() + CHALLENGE_TTL_SECONDS * 1000);
+  const challengeId = `ch_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`;
+  const reference = generateRandomReferenceKey();
+
+  const stored: StoredChallenge = {
+    challenge_id: challengeId,
+    reference,
+    amount_usdc: Number(params.amountUsdc.toFixed(6)),
+    recipient: params.recipient.trim(),
+    platform_wallet: treasuryWallet,
+    resource: params.resource,
+    created_at: now.toISOString(),
+    expires_at: expires.toISOString(),
+  };
+
+  memoryChallenges.set(challengeId, stored);
+  if (memoryChallenges.size > 2000) {
+    const oldest = memoryChallenges.keys().next().value;
+    if (oldest) memoryChallenges.delete(oldest);
+  }
+  if (params.env.PAYKA_TOOLS) {
+    try {
+      await params.env.PAYKA_TOOLS.put(
+        `${CHALLENGE_PREFIX}${challengeId}`,
+        JSON.stringify(stored),
+        { expirationTtl: CHALLENGE_TTL_SECONDS }
+      );
+    } catch {
+      // Keep isolate copy active if KV write transiently fails
+    }
+  }
+  return stored;
+}
+
+export async function loadStoredChallenge(
+  challengeId: string,
+  env: WorkerEnv
+): Promise<StoredChallenge | null> {
+  const id = (challengeId || '').trim();
+  if (!id) return null;
+  if (env.PAYKA_TOOLS) {
+    try {
+      const fromKv = await env.PAYKA_TOOLS.get<StoredChallenge>(`${CHALLENGE_PREFIX}${id}`, 'json');
+      if (fromKv) return fromKv;
+    } catch {
+      // fall through
+    }
+  }
+  return memoryChallenges.get(id) || null;
+}
+
+async function consumeStoredChallenge(challengeId: string, env: WorkerEnv): Promise<void> {
+  const id = (challengeId || '').trim();
+  if (!id) return;
+  memoryChallenges.delete(id);
+  if (env.PAYKA_TOOLS) {
+    try {
+      await env.PAYKA_TOOLS.delete(`${CHALLENGE_PREFIX}${id}`);
+    } catch {}
+  }
+}
+
 /**
- * Constructs an HTTP 402 Payment Required response with both Base64 `PAYMENT-REQUIRED`
- * header and readable JSON body (including both 95% seller and 5% treasury wallets).
+ * Looks up a confirmed transaction signature referencing `challenge.reference` on Solana RPC.
+ * Powers automatic payment detection for Mobile & Telegram Solana Pay checkout (P0-7).
  */
-export function buildPaymentRequiredResponse(params: {
+export async function findTransactionSignatureByReference(
+  referenceKey: string,
+  env: WorkerEnv
+): Promise<{ found: boolean; signature?: string; error?: string }> {
+  if (!isValidSolanaPublicKey(referenceKey)) {
+    return { found: false, error: 'Invalid reference key.' };
+  }
+  try {
+    const rpcRes = await fetchSolanaRpcWithFallback(env, {
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'getSignaturesForAddress',
+      params: [referenceKey, { limit: 1, commitment: 'confirmed' }],
+    });
+    if (!rpcRes.ok) {
+      return { found: false, error: `Solana RPC HTTP ${rpcRes.status}` };
+    }
+    const json = (await rpcRes.json()) as {
+      result?: Array<{ signature: string; err: unknown; confirmationStatus?: string }>;
+      error?: { message?: string };
+    };
+    const first = json.result?.[0];
+    if (first && first.err === null && first.signature) {
+      return { found: true, signature: first.signature };
+    }
+    return { found: false };
+  } catch (err) {
+    return { found: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+/**
+ * Constructs an HTTP 402 Payment Required response bound to a persisted server challenge
+ * and random Solana Pay `reference` public key.
+ */
+export async function buildPaymentRequiredResponse(params: {
   amountUsdc: number;
   recipient: string;
   resource: string;
   env?: WorkerEnv;
   errorCode?: string;
   reason?: string;
-}): Response {
+  existingChallenge?: StoredChallenge;
+}): Promise<Response> {
   const env = params.env || {};
   const treasuryWallet = (env.PAYKA_TREASURY_WALLET || DEFAULT_SELLER_WALLET).trim();
   const devnet = isDevnetRpc(env);
   const usdcMint = getExpectedUsdcMint(env);
   const demoAllowed = isDemoSignatureAllowed(env);
 
-  const now = new Date();
-  const expires = new Date(now.getTime() + 120_000);
-  const challengeId = `ch_${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`;
+  const stored =
+    params.existingChallenge ||
+    (await createAndStoreChallenge({
+      amountUsdc: params.amountUsdc,
+      recipient: params.recipient,
+      resource: params.resource,
+      env,
+    }));
+
   const sellerUsdc = Number((params.amountUsdc * 0.95).toFixed(6));
   const platformUsdc = Number((params.amountUsdc - sellerUsdc).toFixed(6));
 
@@ -207,6 +349,7 @@ export function buildPaymentRequiredResponse(params: {
     amount_usdc: params.amountUsdc,
     recipient: params.recipient,
     platform_wallet: treasuryWallet,
+    reference: stored.reference,
     split: {
       seller: '95%',
       platform: '5%',
@@ -215,9 +358,9 @@ export function buildPaymentRequiredResponse(params: {
     },
     non_custodial: true,
     max_tx_age_seconds: MAX_TX_AGE_SECONDS,
-    challenge_id: challengeId,
+    challenge_id: stored.challenge_id,
     resource: params.resource,
-    expires_at: expires.toISOString(),
+    expires_at: stored.expires_at,
   };
 
   const encodedHeader = toBase64(JSON.stringify(payload));
@@ -228,7 +371,7 @@ export function buildPaymentRequiredResponse(params: {
       status: 402,
       message:
         params.reason ||
-        `HTTP 402 Payment Required — settle $${params.amountUsdc.toFixed(2)} USDC on Solana (95% direct to seller, 5% payKA treasury) and retry with PAYMENT-SIGNATURE header.`,
+        `HTTP 402 Payment Required — settle $${params.amountUsdc.toFixed(2)} USDC on Solana (95% direct to seller, 5% payKA treasury) including reference ${stored.reference} and retry with PAYMENT-SIGNATURE + X-Payment-Challenge-Id headers.`,
       payment_required: payload,
       ...(demoAllowed
         ? {
@@ -237,7 +380,7 @@ export function buildPaymentRequiredResponse(params: {
           }
         : {
             production_notice:
-              'Production x402 verification active: submit a finalized Solana USDC transfer signature (<5 min old, single-use) via PAYMENT-SIGNATURE.',
+              'Production x402 verification active: submit a finalized Solana USDC transfer signature containing the challenge reference key via PAYMENT-SIGNATURE and X-Payment-Challenge-Id.',
           }),
     },
     402,
@@ -250,14 +393,12 @@ export function buildPaymentRequiredResponse(params: {
       'X-Payment-Recipient': params.recipient,
       'X-Payment-Platform-Wallet': treasuryWallet,
       'X-Payment-Split': `95% Seller ($${sellerUsdc.toFixed(4)}) / 5% payKA ($${platformUsdc.toFixed(4)})`,
-      'X-Payment-Challenge-Id': challengeId,
+      'X-Payment-Challenge-Id': stored.challenge_id,
+      'X-Payment-Reference': stored.reference,
     }
   );
 }
 
-/**
- * Extracts payment signature from standard `PAYMENT-SIGNATURE` header (or fallback `X-Payment-Proof`).
- */
 export function extractPaymentSignature(request: Request): string | null {
   const direct = request.headers.get('PAYMENT-SIGNATURE')?.trim();
   if (direct) return direct;
@@ -265,6 +406,20 @@ export function extractPaymentSignature(request: Request): string | null {
   if (fallback) return fallback;
   return null;
 }
+
+export function extractPaymentChallengeId(request: Request): string | null {
+  const headerVal = request.headers.get('X-Payment-Challenge-Id')?.trim();
+  if (headerVal) return headerVal;
+  try {
+    const q = new URL(request.url).searchParams.get('challengeId')?.trim();
+    if (q) return q;
+  } catch {}
+  return null;
+}
+
+// ---------------------------------------------------------------------------
+// Exact Integer SPL Base-Unit Accounting (6 Decimals)
+// ---------------------------------------------------------------------------
 
 interface TokenBalanceEntry {
   accountIndex?: number;
@@ -278,34 +433,23 @@ interface TokenBalanceEntry {
   };
 }
 
-function parseUiUsdc(entry: TokenBalanceEntry | undefined): number {
-  if (!entry?.uiTokenAmount) return 0;
+function parseAtomicUsdc(entry: TokenBalanceEntry | undefined): bigint {
+  if (!entry?.uiTokenAmount) return 0n;
+  if (typeof entry.uiTokenAmount.amount === 'string' && /^\d+$/.test(entry.uiTokenAmount.amount)) {
+    return BigInt(entry.uiTokenAmount.amount);
+  }
   if (typeof entry.uiTokenAmount.uiAmount === 'number' && Number.isFinite(entry.uiTokenAmount.uiAmount)) {
-    return entry.uiTokenAmount.uiAmount;
+    return BigInt(Math.round(entry.uiTokenAmount.uiAmount * 10 ** USDC_DECIMALS));
   }
-  if (entry.uiTokenAmount.uiAmountString) {
-    const parsed = Number(entry.uiTokenAmount.uiAmountString);
-    if (Number.isFinite(parsed)) return parsed;
-  }
-  if (entry.uiTokenAmount.amount) {
-    const decimals = entry.uiTokenAmount.decimals ?? 6;
-    const parsed = Number(entry.uiTokenAmount.amount) / Math.pow(10, decimals);
-    if (Number.isFinite(parsed)) return parsed;
-  }
-  return 0;
+  return 0n;
 }
 
-/**
- * Sums net SPL USDC balance increase across ALL token accounts owned by `owner`
- * for `expectedMint` in a confirmed Solana transaction.
- * Properly handles newly created destination ATAs absent from `preTokenBalances`.
- */
-function sumOwnerUsdcDelta(
+function sumOwnerUsdcDeltaAtomic(
   preBalances: TokenBalanceEntry[],
   postBalances: TokenBalanceEntry[],
   owner: string,
   expectedMint: string
-): { found: boolean; deltaUsdc: number } {
+): { found: boolean; deltaAtomic: bigint } {
   const preByIndex = new Map<number, TokenBalanceEntry>();
   for (const pre of preBalances) {
     if (typeof pre.accountIndex === 'number' && pre.mint === expectedMint && pre.owner === owner) {
@@ -314,20 +458,40 @@ function sumOwnerUsdcDelta(
   }
 
   let found = false;
-  let totalDelta = 0;
+  let totalDelta = 0n;
 
   for (const post of postBalances) {
     if (post.mint !== expectedMint || post.owner !== owner) continue;
     found = true;
     const pre =
       typeof post.accountIndex === 'number' ? preByIndex.get(post.accountIndex) : undefined;
-    const delta = parseUiUsdc(post) - parseUiUsdc(pre);
-    if (delta > 0) {
+    const delta = parseAtomicUsdc(post) - parseAtomicUsdc(pre);
+    if (delta > 0n) {
       totalDelta += delta;
     }
   }
 
-  return { found, deltaUsdc: Number(totalDelta.toFixed(6)) };
+  return { found, deltaAtomic: totalDelta };
+}
+
+function extractTxAccountKeyStrings(txResult: any): Set<string> {
+  const keys = new Set<string>();
+  const rawKeys = txResult?.transaction?.message?.accountKeys || [];
+  for (const entry of rawKeys) {
+    if (typeof entry === 'string') {
+      keys.add(entry);
+    } else if (entry && typeof entry.pubkey === 'string') {
+      keys.add(entry.pubkey);
+    }
+  }
+  // Include loaded v0 lookup table addresses if present
+  const loaded = txResult?.meta?.loadedAddresses;
+  if (loaded) {
+    for (const k of [...(loaded.writable || []), ...(loaded.readonly || [])]) {
+      if (typeof k === 'string') keys.add(k);
+    }
+  }
+  return keys;
 }
 
 async function isSignatureRedeemed(sig: string, env: WorkerEnv): Promise<boolean> {
@@ -340,7 +504,7 @@ async function isSignatureRedeemed(sig: string, env: WorkerEnv): Promise<boolean
         return true;
       }
     } catch {
-      // Fall through to memory cache if KV read fails transiently
+      // Fail closed if KV cannot be read in production? Keep memory cache fallback locally.
     }
   }
   return false;
@@ -348,7 +512,7 @@ async function isSignatureRedeemed(sig: string, env: WorkerEnv): Promise<boolean
 
 async function markSignatureRedeemed(
   sig: string,
-  meta: { amountUsdc: number; recipient: string; resource: string; blockTime: number },
+  meta: { amountUsdc: number; recipient: string; resource: string; blockTime: number; challengeId?: string },
   env: WorkerEnv
 ): Promise<void> {
   memoryUsedSignatures.set(sig, Date.now());
@@ -357,46 +521,52 @@ async function markSignatureRedeemed(
     if (oldestKey) memoryUsedSignatures.delete(oldestKey);
   }
   if (env.PAYKA_TOOLS) {
-    try {
-      await env.PAYKA_TOOLS.put(
-        `${USED_SIG_PREFIX}${sig}`,
-        JSON.stringify({ ...meta, redeemed_at: new Date().toISOString() }),
-        { expirationTtl: USED_SIG_TTL_SECONDS }
-      );
-    } catch {
-      // Keep isolate replay map populated even if KV write fails
-    }
+    await env.PAYKA_TOOLS.put(
+      `${USED_SIG_PREFIX}${sig}`,
+      JSON.stringify({ ...meta, redeemed_at: new Date().toISOString() }),
+      { expirationTtl: USED_SIG_TTL_SECONDS }
+    );
+  }
+  if (meta.challengeId) {
+    await consumeStoredChallenge(meta.challengeId, env);
   }
 }
 
 /**
- * Verifies a Solana USDC payment signature with strict fail-closed security:
- *  - Rejects missing/malformed signatures
- *  - Rejects demo_tx_* unless ALLOW_DEMO_SIGNATURE="true"
- *  - Rejects replayed signatures already recorded in KV (`used_sig:<sig>`)
- *  - Verifies finalized/confirmed tx via Solana RPC `getTransaction`
- *  - Rejects transactions missing `blockTime` or older than 5 minutes (300s)
- *  - Fail-closed SPL USDC delta check on BOTH 95% seller and 5% treasury wallets
+ * Verifies a Solana USDC payment signature with strict fail-closed challenge binding
+ * and two-phase commit (`commitRedemption()` must be called ONLY after upstream succeeds!).
  */
 export async function verifyPaymentSignature(params: {
   signature: string | null;
+  challengeId?: string | null;
   amountUsdc: number;
   recipient?: string;
   resource: string;
   env: WorkerEnv;
-}): Promise<{ ok: true; receipt: PaymentReceipt } | { ok: false; response: Response }> {
+}): Promise<
+  | { ok: true; receipt: PaymentReceipt; commitRedemption: () => Promise<void> }
+  | { ok: false; response: Response }
+> {
   const startedAt = Date.now();
   const treasuryWallet = (params.env.PAYKA_TREASURY_WALLET || DEFAULT_SELLER_WALLET).trim();
   const recipient = (params.recipient || treasuryWallet).trim();
   const expectedMint = getExpectedUsdcMint(params.env);
   const devnet = isDevnetRpc(params.env);
-  const sellerUsdc = Number((params.amountUsdc * 0.95).toFixed(6));
-  const platformUsdc = Number((params.amountUsdc - sellerUsdc).toFixed(6));
+
+  const totalAtomic = BigInt(Math.round(params.amountUsdc * 10 ** USDC_DECIMALS));
+  const sellerAtomic =
+    recipient === treasuryWallet
+      ? totalAtomic
+      : BigInt(Math.round(params.amountUsdc * 0.95 * 10 ** USDC_DECIMALS));
+  const platformAtomic = recipient === treasuryWallet ? 0n : totalAtomic - sellerAtomic;
+
+  const sellerUsdc = Number(sellerAtomic) / 10 ** USDC_DECIMALS;
+  const platformUsdc = Number(platformAtomic) / 10 ** USDC_DECIMALS;
 
   if (!params.signature) {
     return {
       ok: false,
-      response: buildPaymentRequiredResponse({
+      response: await buildPaymentRequiredResponse({
         amountUsdc: params.amountUsdc,
         recipient,
         resource: params.resource,
@@ -413,14 +583,14 @@ export async function verifyPaymentSignature(params: {
     if (!allowDemo) {
       return {
         ok: false,
-        response: buildPaymentRequiredResponse({
+        response: await buildPaymentRequiredResponse({
           amountUsdc: params.amountUsdc,
           recipient,
           resource: params.resource,
           env: params.env,
           errorCode: 'demo_signature_disabled',
           reason:
-            'Demo signatures (`demo_tx_*`) are disabled in production. Connect a Solana wallet (Phantom, Solflare, or Backpack) to settle real USDC via x402.',
+            'Demo signatures are disabled in production. Settle real Solana USDC via x402 using a challenge reference key.',
         }),
       };
     }
@@ -435,6 +605,7 @@ export async function verifyPaymentSignature(params: {
         network: 'solana-devnet-demo',
         currency: 'USDC',
         usdc_mint: expectedMint,
+        challenge_id: params.challengeId || 'ch_demo',
         signature: sig,
         short_signature: shortSig,
         amount_usdc: params.amountUsdc,
@@ -448,6 +619,7 @@ export async function verifyPaymentSignature(params: {
         latency_ms: Math.max(12, Date.now() - startedAt),
         solscan_url: `https://solscan.io/tx/${encodeURIComponent(sig)}?cluster=devnet`,
       },
+      commitRedemption: async () => {},
     };
   }
 
@@ -455,7 +627,7 @@ export async function verifyPaymentSignature(params: {
   if (!/^[1-9A-HJ-NP-Za-km-z]{64,96}$/.test(sig)) {
     return {
       ok: false,
-      response: buildPaymentRequiredResponse({
+      response: await buildPaymentRequiredResponse({
         amountUsdc: params.amountUsdc,
         recipient,
         resource: params.resource,
@@ -466,11 +638,81 @@ export async function verifyPaymentSignature(params: {
     };
   }
 
-  // Step 2.2A: Reject replayed signatures BEFORE hitting RPC
+  // P0-3: Require a valid, unexpired, server-stored challenge bound to this resource & recipient
+  const challengeId = (params.challengeId || '').trim();
+  if (!challengeId) {
+    return {
+      ok: false,
+      response: await buildPaymentRequiredResponse({
+        amountUsdc: params.amountUsdc,
+        recipient,
+        resource: params.resource,
+        env: params.env,
+        errorCode: 'challenge_id_required',
+        reason:
+          'Missing X-Payment-Challenge-Id header. Request a fresh HTTP 402 challenge, attach its Solana Pay reference key to your USDC transfer, and submit both PAYMENT-SIGNATURE and X-Payment-Challenge-Id.',
+      }),
+    };
+  }
+
+  const storedChallenge = await loadStoredChallenge(challengeId, params.env);
+  if (!storedChallenge) {
+    return {
+      ok: false,
+      response: await buildPaymentRequiredResponse({
+        amountUsdc: params.amountUsdc,
+        recipient,
+        resource: params.resource,
+        env: params.env,
+        errorCode: 'challenge_not_found_or_expired',
+        reason: `Payment challenge "${challengeId}" was not found, already consumed, or expired. Request a fresh HTTP 402 challenge.`,
+      }),
+    };
+  }
+
+  if (Date.now() > Date.parse(storedChallenge.expires_at)) {
+    await consumeStoredChallenge(challengeId, params.env);
+    return {
+      ok: false,
+      response: await buildPaymentRequiredResponse({
+        amountUsdc: params.amountUsdc,
+        recipient,
+        resource: params.resource,
+        env: params.env,
+        errorCode: 'challenge_expired',
+        reason: `Payment challenge "${challengeId}" expired at ${storedChallenge.expires_at}.`,
+      }),
+    };
+  }
+
+  // Verify challenge matches target recipient & amount & resource path prefix
+  const requestedPath = params.resource.split('?')[0];
+  const challengePath = storedChallenge.resource.split('?')[0];
+  if (
+    storedChallenge.recipient !== recipient ||
+    storedChallenge.amount_usdc + 1e-6 < params.amountUsdc ||
+    (requestedPath !== challengePath &&
+      !challengePath.endsWith(requestedPath) &&
+      !requestedPath.endsWith(challengePath))
+  ) {
+    return {
+      ok: false,
+      response: await buildPaymentRequiredResponse({
+        amountUsdc: params.amountUsdc,
+        recipient,
+        resource: params.resource,
+        env: params.env,
+        errorCode: 'challenge_mismatch',
+        reason: `Payment challenge "${challengeId}" does not match the requested tool, price, or recipient.`,
+      }),
+    };
+  }
+
+  // Reject replayed signatures BEFORE hitting RPC
   if (await isSignatureRedeemed(sig, params.env)) {
     return {
       ok: false,
-      response: buildPaymentRequiredResponse({
+      response: await buildPaymentRequiredResponse({
         amountUsdc: params.amountUsdc,
         recipient,
         resource: params.resource,
@@ -481,7 +723,7 @@ export async function verifyPaymentSignature(params: {
     };
   }
 
-  // Step 2.1: Live Solana RPC Verification (`getTransaction` with confirmed commitment)
+  // Live Solana RPC Verification (`getTransaction` with confirmed commitment)
   try {
     const rpcRes = await fetchSolanaRpcWithFallback(params.env, {
       jsonrpc: '2.0',
@@ -500,11 +742,12 @@ export async function verifyPaymentSignature(params: {
     if (!rpcRes.ok) {
       return {
         ok: false,
-        response: buildPaymentRequiredResponse({
+        response: await buildPaymentRequiredResponse({
           amountUsdc: params.amountUsdc,
           recipient,
           resource: params.resource,
           env: params.env,
+          existingChallenge: storedChallenge,
           errorCode: 'solana_rpc_unavailable',
           reason: `Solana RPC verification unavailable (HTTP ${rpcRes.status}). Configure a dedicated Helius/QuickNode SOLANA_RPC_URL secret.`,
         }),
@@ -514,10 +757,12 @@ export async function verifyPaymentSignature(params: {
     const rpcJson = (await rpcRes.json()) as {
       result?: {
         blockTime?: number | null;
+        transaction?: { message?: { accountKeys?: unknown[] } };
         meta?: {
           err: unknown;
           postTokenBalances?: TokenBalanceEntry[];
           preTokenBalances?: TokenBalanceEntry[];
+          loadedAddresses?: { writable?: string[]; readonly?: string[] };
         };
       } | null;
       error?: { message?: string };
@@ -526,11 +771,12 @@ export async function verifyPaymentSignature(params: {
     if (rpcJson.error) {
       return {
         ok: false,
-        response: buildPaymentRequiredResponse({
+        response: await buildPaymentRequiredResponse({
           amountUsdc: params.amountUsdc,
           recipient,
           resource: params.resource,
           env: params.env,
+          existingChallenge: storedChallenge,
           errorCode: 'solana_rpc_error',
           reason: `Solana RPC error: ${rpcJson.error.message || 'Unknown RPC failure'}.`,
         }),
@@ -540,11 +786,12 @@ export async function verifyPaymentSignature(params: {
     if (!rpcJson.result || !rpcJson.result.meta) {
       return {
         ok: false,
-        response: buildPaymentRequiredResponse({
+        response: await buildPaymentRequiredResponse({
           amountUsdc: params.amountUsdc,
           recipient,
           resource: params.resource,
           env: params.env,
+          existingChallenge: storedChallenge,
           errorCode: 'transaction_not_found',
           reason: 'Solana transaction signature not found or not yet confirmed onchain.',
         }),
@@ -554,28 +801,47 @@ export async function verifyPaymentSignature(params: {
     if (rpcJson.result.meta.err !== null) {
       return {
         ok: false,
-        response: buildPaymentRequiredResponse({
+        response: await buildPaymentRequiredResponse({
           amountUsdc: params.amountUsdc,
           recipient,
           resource: params.resource,
           env: params.env,
+          existingChallenge: storedChallenge,
           errorCode: 'transaction_failed',
           reason: 'Solana transaction failed onchain (meta.err !== null).',
         }),
       };
     }
 
-    // Step 2.2B: Enforce transaction freshness (`blockTime` within last 5 minutes)
+    // P0-3: Verify the transaction explicitly contains this challenge's Solana Pay `reference` key
+    const txKeys = extractTxAccountKeyStrings(rpcJson.result);
+    if (!txKeys.has(storedChallenge.reference)) {
+      return {
+        ok: false,
+        response: await buildPaymentRequiredResponse({
+          amountUsdc: params.amountUsdc,
+          recipient,
+          resource: params.resource,
+          env: params.env,
+          existingChallenge: storedChallenge,
+          errorCode: 'challenge_reference_missing',
+          reason: `Transaction does not contain challenge reference key ${shortAddress(storedChallenge.reference)}. Payments must be bound to their issued HTTP 402 challenge.`,
+        }),
+      };
+    }
+
+    // Enforce transaction freshness (`blockTime` within last 5 minutes)
     const blockTime = rpcJson.result.blockTime;
     const nowSec = Math.floor(Date.now() / 1000);
     if (typeof blockTime !== 'number' || !Number.isFinite(blockTime)) {
       return {
         ok: false,
-        response: buildPaymentRequiredResponse({
+        response: await buildPaymentRequiredResponse({
           amountUsdc: params.amountUsdc,
           recipient,
           resource: params.resource,
           env: params.env,
+          existingChallenge: storedChallenge,
           errorCode: 'missing_block_time',
           reason: 'Solana transaction is missing blockTime metadata and cannot be verified for freshness.',
         }),
@@ -586,7 +852,7 @@ export async function verifyPaymentSignature(params: {
     if (ageSeconds > MAX_TX_AGE_SECONDS) {
       return {
         ok: false,
-        response: buildPaymentRequiredResponse({
+        response: await buildPaymentRequiredResponse({
           amountUsdc: params.amountUsdc,
           recipient,
           resource: params.resource,
@@ -597,72 +863,75 @@ export async function verifyPaymentSignature(params: {
       };
     }
 
-    // Step 2.1: STRICT FAIL-CLOSED SPL USDC SPLIT VERIFICATION
+    // EXACT INTEGER SPL BASE-UNIT 95/5 VERIFICATION (Zero float tolerance)
     const postBalances = rpcJson.result.meta.postTokenBalances || [];
     const preBalances = rpcJson.result.meta.preTokenBalances || [];
-    const tolerance = 0.995; // allows only sub-cent atomic rounding
 
     if (recipient === treasuryWallet) {
-      // Built-in payKA tool (seller === treasury): require 100% combined USDC transfer
-      const totalCheck = sumOwnerUsdcDelta(preBalances, postBalances, treasuryWallet, expectedMint);
-      const minTotal = Number((params.amountUsdc * tolerance).toFixed(6));
-
-      if (!totalCheck.found || totalCheck.deltaUsdc + 1e-6 < minTotal) {
+      const totalCheck = sumOwnerUsdcDeltaAtomic(preBalances, postBalances, treasuryWallet, expectedMint);
+      if (!totalCheck.found || totalCheck.deltaAtomic < totalAtomic) {
         return {
           ok: false,
-          response: buildPaymentRequiredResponse({
+          response: await buildPaymentRequiredResponse({
             amountUsdc: params.amountUsdc,
             recipient,
             resource: params.resource,
             env: params.env,
+            existingChallenge: storedChallenge,
             errorCode: 'insufficient_usdc_transfer',
-            reason: `Fail-closed check rejected tx: treasury ${shortAddress(treasuryWallet)} received $${totalCheck.deltaUsdc.toFixed(4)} USDC (required $${params.amountUsdc.toFixed(2)} USDC on mint ${shortAddress(expectedMint)}).`,
+            reason: `Fail-closed check rejected tx: treasury ${shortAddress(treasuryWallet)} received ${(Number(totalCheck.deltaAtomic) / 1e6).toFixed(6)} USDC (required exact ${params.amountUsdc.toFixed(2)} USDC).`,
           }),
         };
       }
     } else {
-      // Independent Seller Studio builder: require BOTH 95% seller AND 5% treasury deltas atomically!
-      const sellerCheck = sumOwnerUsdcDelta(preBalances, postBalances, recipient, expectedMint);
-      const treasuryCheck = sumOwnerUsdcDelta(preBalances, postBalances, treasuryWallet, expectedMint);
+      const sellerCheck = sumOwnerUsdcDeltaAtomic(preBalances, postBalances, recipient, expectedMint);
+      const treasuryCheck = sumOwnerUsdcDeltaAtomic(preBalances, postBalances, treasuryWallet, expectedMint);
 
-      const minSeller = Number((sellerUsdc * tolerance).toFixed(6));
-      const minTreasury = Number((platformUsdc * tolerance).toFixed(6));
-
-      if (!sellerCheck.found || sellerCheck.deltaUsdc + 1e-6 < minSeller) {
+      if (!sellerCheck.found || sellerCheck.deltaAtomic < sellerAtomic) {
         return {
           ok: false,
-          response: buildPaymentRequiredResponse({
+          response: await buildPaymentRequiredResponse({
             amountUsdc: params.amountUsdc,
             recipient,
             resource: params.resource,
             env: params.env,
+            existingChallenge: storedChallenge,
             errorCode: 'insufficient_seller_payout',
-            reason: `Fail-closed 95% split check failed: seller ${shortAddress(recipient)} received $${sellerCheck.deltaUsdc.toFixed(4)} USDC, below required 95% ($${sellerUsdc.toFixed(4)} USDC).`,
+            reason: `Fail-closed 95% split check failed: seller ${shortAddress(recipient)} received ${(Number(sellerCheck.deltaAtomic) / 1e6).toFixed(6)} USDC, below required 95% (${sellerUsdc.toFixed(6)} USDC).`,
           }),
         };
       }
 
-      if (!treasuryCheck.found || treasuryCheck.deltaUsdc + 1e-6 < minTreasury) {
+      if (!treasuryCheck.found || treasuryCheck.deltaAtomic < platformAtomic) {
         return {
           ok: false,
-          response: buildPaymentRequiredResponse({
+          response: await buildPaymentRequiredResponse({
             amountUsdc: params.amountUsdc,
             recipient,
             resource: params.resource,
             env: params.env,
+            existingChallenge: storedChallenge,
             errorCode: 'insufficient_platform_fee',
-            reason: `Fail-closed 5% fee check failed: payKA treasury ${shortAddress(treasuryWallet)} received $${treasuryCheck.deltaUsdc.toFixed(4)} USDC, below required 5% ($${platformUsdc.toFixed(4)} USDC) in the same atomic transaction.`,
+            reason: `Fail-closed 5% fee check failed: payKA treasury ${shortAddress(treasuryWallet)} received ${(Number(treasuryCheck.deltaAtomic) / 1e6).toFixed(6)} USDC, below required 5% (${platformUsdc.toFixed(6)} USDC).`,
           }),
         };
       }
     }
 
-    // Record signature in KV + isolate memory so it can NEVER be replayed
-    await markSignatureRedeemed(
-      sig,
-      { amountUsdc: params.amountUsdc, recipient, resource: params.resource, blockTime },
-      params.env
-    );
+    // P0-5: Do NOT burn the signature yet! Return `commitRedemption` to run ONLY after CoinGecko returns 200 OK.
+    const commitRedemption = async () => {
+      await markSignatureRedeemed(
+        sig,
+        {
+          amountUsdc: params.amountUsdc,
+          recipient,
+          resource: params.resource,
+          blockTime,
+          challengeId: storedChallenge.challenge_id,
+        },
+        params.env
+      );
+    };
 
     const shortSig = `${sig.slice(0, 6)}...${sig.slice(-6)}`;
     return {
@@ -674,6 +943,8 @@ export async function verifyPaymentSignature(params: {
         network: devnet ? 'solana-devnet' : 'solana-mainnet',
         currency: 'USDC',
         usdc_mint: expectedMint,
+        challenge_id: storedChallenge.challenge_id,
+        reference: storedChallenge.reference,
         signature: sig,
         short_signature: shortSig,
         amount_usdc: params.amountUsdc,
@@ -690,15 +961,17 @@ export async function verifyPaymentSignature(params: {
           ? `https://solscan.io/tx/${sig}?cluster=devnet`
           : `https://solscan.io/tx/${sig}`,
       },
+      commitRedemption,
     };
   } catch (err) {
     return {
       ok: false,
-      response: buildPaymentRequiredResponse({
+      response: await buildPaymentRequiredResponse({
         amountUsdc: params.amountUsdc,
         recipient,
         resource: params.resource,
         env: params.env,
+        existingChallenge: storedChallenge,
         errorCode: 'solana_rpc_exception',
         reason: `Solana RPC verification error: ${err instanceof Error ? err.message : String(err)}`,
       }),

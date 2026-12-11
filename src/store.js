@@ -7,8 +7,8 @@
  */
 
 const STORAGE_KEY = 'payka_live_session_v1';
-const TREASURY_WALLET_SHORT = '7xKX...9mPq';
 const TREASURY_WALLET_FULL = '7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU';
+const TREASURY_WALLET_SHORT = `${TREASURY_WALLET_FULL.slice(0, 4)}...${TREASURY_WALLET_FULL.slice(-4)}`;
 const DEFAULT_BONK_MINT = 'DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263';
 
 const BASE_TOOLS = [
@@ -177,13 +177,16 @@ function createFreshState() {
     workerAllowDemoSignature: false,
     workerSolanaNetwork: 'solana-mainnet',
     workerUsdcMint: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v',
+    workerTreasuryWallet: TREASURY_WALLET_FULL,
+    workerTreasuryWalletShort: TREASURY_WALLET_SHORT,
+    telegramContext: null,
     wallet: {
       mode: 'real', // 'real' (Phantom/Solflare/Backpack) | 'sandbox' (local demo_tx_*)
       connectedReal: false,
       providerId: null,
       providerName: null,
-      address: TREASURY_WALLET_SHORT,
-      fullAddress: TREASURY_WALLET_FULL,
+      address: 'Not Connected',
+      fullAddress: '',
       balanceUsdc: 2.0,
       realBalanceUsdc: 0.0,
       demoMode: false,
@@ -193,11 +196,11 @@ function createFreshState() {
       dailyLimit: 2.0,
       dailySpent: 0.0,
     },
-    tools: BASE_TOOLS.map((t) => ({ ...t })),
+    tools: BASE_TOOLS.map((t) => ({ ...t, ownedByUser: false, payoutWallet: TREASURY_WALLET_FULL })),
     receipts: [],
     seller: {
       earningsUsdc: 0.0,
-      payoutWallet: TREASURY_WALLET_SHORT,
+      payoutWallet: '',
       totalPaidCalls: 0,
       solscanPayoutsUrl: `https://solscan.io/account/${TREASURY_WALLET_FULL}`,
     },
@@ -359,12 +362,24 @@ export function toggleSound() {
   return state.soundEnabled;
 }
 
-export function setWorkerStatus({ online, tierLabel, allowDemoSignature, solanaNetwork, usdcMint }) {
+export function setTelegramContext(ctx) {
+  state.telegramContext = ctx || null;
+  notify('telegramContext');
+}
+
+export function setWorkerStatus({
+  online,
+  tierLabel,
+  allowDemoSignature,
+  solanaNetwork,
+  usdcMint,
+  treasuryWallet,
+  treasuryWalletShort,
+}) {
   state.workerOnline = Boolean(online);
   if (tierLabel) state.workerTierLabel = tierLabel;
   if (typeof allowDemoSignature === 'boolean') {
     state.workerAllowDemoSignature = allowDemoSignature;
-    // Auto-select real wallet mode when production locks out demo_tx_* unless user explicitly connected/switched
     if (!allowDemoSignature && !state.wallet.connectedReal) {
       state.wallet.mode = 'real';
       state.wallet.demoMode = false;
@@ -375,6 +390,17 @@ export function setWorkerStatus({ online, tierLabel, allowDemoSignature, solanaN
   }
   if (solanaNetwork) state.workerSolanaNetwork = solanaNetwork;
   if (usdcMint) state.workerUsdcMint = usdcMint;
+  if (treasuryWallet) {
+    state.workerTreasuryWallet = treasuryWallet;
+    state.workerTreasuryWalletShort =
+      treasuryWalletShort || `${treasuryWallet.slice(0, 4)}...${treasuryWallet.slice(-4)}`;
+    state.tools.forEach((t) => {
+      if (!t.isCustomSellerTool) {
+        t.payoutWallet = treasuryWallet;
+        t.sellerWallet = state.workerTreasuryWalletShort;
+      }
+    });
+  }
   notify('workerStatus');
 }
 

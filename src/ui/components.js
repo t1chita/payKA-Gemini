@@ -456,7 +456,7 @@ export function openSpendCapModal({ tool, reasonMessage, onApproveOnce, onCancel
             </div>
             <div class="flex-between" style="font-size: 13px;">
               <span>Direct 95% Seller Settlement</span>
-              <strong class="mono">${escapeHtml(tool.sellerWallet || '7xKX...9mPq')} ($${(tool.priceUsdc * 0.95).toFixed(4)})</strong>
+              <strong class="mono">${escapeHtml(tool.sellerWallet || state.workerTreasuryWalletShort || '7xKX...gAsU')} ($${(tool.priceUsdc * 0.95).toFixed(4)})</strong>
             </div>
           </div>
 
