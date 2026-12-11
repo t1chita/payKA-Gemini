@@ -12,6 +12,7 @@ import { playClick, playUnlockSuccess, playGuardrailAlert } from '../ui/soundFX.
 import {
   renderBackBarHtml,
   bindBackButton,
+  buildXShareIntentUrl,
   renderPlugAndPlayHtml,
   bindPlugAndPlay,
   refreshWiredElements,
@@ -88,7 +89,8 @@ export function renderSellerStudioView(container, navigate, goBack) {
   const sellerGets = (numericPrice * 0.95).toFixed(4);
   const paykaFee = (numericPrice * 0.05).toFixed(4);
   const cleanSlug = slugify(draft.slug);
-  const shareUrl = `payka.link/${cleanSlug}`;
+  const workerOrigin = (state.workerBaseUrl || window.location.origin).replace(/\/+$/, '');
+  const shareUrl = `${workerOrigin}/blink/${cleanSlug}`;
 
   container.innerHTML = `
     <div class="view-enter">
@@ -251,7 +253,7 @@ export function renderSellerStudioView(container, navigate, goBack) {
               <div class="blink-preview-card">
                 <div class="blink-banner">
                   <div class="flex-between" style="margin-bottom: 8px;">
-                    <span class="mono" style="font-size: 11px; color: #FFD166;">⚡ SOLANA BLINK · payKA x402</span>
+                    <span class="mono" style="font-size: 11px; color: #FFD166;">SOLANA BLINK · payKA x402</span>
                     <span id="blink-price-badge" class="mono" style="font-size: 11.5px; font-weight: 700; background: #14F195; color: #1A1A1A; padding: 2px 8px; border-radius: 999px;">
                       $${numericPrice.toFixed(2)} USDC
                     </span>
@@ -259,8 +261,8 @@ export function renderSellerStudioView(container, navigate, goBack) {
                   <div id="blink-title" style="font-family: var(--font-display); font-size: 24px; line-height: 1.15;">
                     ${escapeHtml(draft.name || 'Your payKA Endpoint')}
                   </div>
-                  <div id="blink-url-sub" class="mono" style="font-size: 11px; color: #A1A1AA; margin-top: 4px;">
-                    https://${escapeHtml(shareUrl)}
+                  <div id="blink-url-sub" class="mono" style="font-size: 11px; color: #A1A1AA; margin-top: 4px; word-break: break-all;">
+                    ${escapeHtml(shareUrl)}
                   </div>
                 </div>
                 <div class="blink-body stack-sm">
@@ -271,9 +273,14 @@ export function renderSellerStudioView(container, navigate, goBack) {
                     <span class="badge badge-mint mono" style="font-size: 10.5px;">CoinGecko Grounded</span>
                     <span class="badge mono" style="font-size: 10.5px;" id="blink-feed-count">${draft.selectedFeedIds.length} API Feeds</span>
                   </div>
-                  <wired-button id="blink-test-btn" class="btn-gold" style="width: 100%; text-align: center; margin-top: 4px;">
-                    Pay $${numericPrice.toFixed(2)} USDC &amp; Run Check
-                  </wired-button>
+                  <div class="flex-row" style="gap: 8px; margin-top: 4px;">
+                    <wired-button id="blink-test-btn" class="btn-gold" style="flex: 1; text-align: center;">
+                      Pay $${numericPrice.toFixed(2)} USDC &amp; Run Check
+                    </wired-button>
+                    <wired-button id="blink-share-x-btn" class="btn-ink" style="text-align: center;">
+                      Post on X
+                    </wired-button>
+                  </div>
                 </div>
               </div>
             </div>
@@ -295,7 +302,8 @@ export function renderSellerStudioView(container, navigate, goBack) {
   const syncLivePreview = () => {
     const p = Math.min(2.0, Math.max(0.05, Number(draft.priceUsdc) || 0.25));
     const slug = slugify(draft.slug);
-    const url = `payka.link/${slug}`;
+    const origin = (getState().workerBaseUrl || window.location.origin).replace(/\/+$/, '');
+    const url = `${origin}/blink/${slug}`;
 
     const setText = (sel, txt) => {
       const el = container.querySelector(sel);
@@ -308,7 +316,7 @@ export function renderSellerStudioView(container, navigate, goBack) {
     setText('#preview-wallet', draft.payoutWallet || '7xKX...9mPq');
     setText('#blink-price-badge', `$${p.toFixed(2)} USDC`);
     setText('#blink-title', draft.name || 'Untitled payKA Endpoint');
-    setText('#blink-url-sub', `https://${url}`);
+    setText('#blink-url-sub', url);
     setText('#blink-desc', draft.description || 'CoinGecko-grounded Solana intelligence.');
     setText('#blink-feed-count', `${draft.selectedFeedIds.length} API Feeds`);
 
@@ -383,16 +391,28 @@ export function renderSellerStudioView(container, navigate, goBack) {
   });
 
   container.querySelector('#studio-copy-link').addEventListener('click', () => {
-    const url = `https://payka.link/${slugify(draft.slug)}`;
-    copyToClipboard(url, `Copied ${url} to clipboard!`);
+    const origin = (getState().workerBaseUrl || window.location.origin).replace(/\/+$/, '');
+    const url = `${origin}/blink/${slugify(draft.slug)}`;
+    copyToClipboard(url, `Copied X Blink URL (${url})!`);
   });
 
   container.querySelector('#blink-test-btn').addEventListener('click', () => {
     playClick();
     showToast(
-      `Solana Blink preview ready! Publish below to activate live HTTP 402 at payka.link/${slugify(draft.slug)}.`,
+      `Solana Blink preview ready. Publish below to activate /blink/${slugify(draft.slug)}.`,
       'gold'
     );
+  });
+
+  container.querySelector('#blink-share-x-btn').addEventListener('click', () => {
+    playClick();
+    const xUrl = buildXShareIntentUrl({
+      baseUrl: getState().workerBaseUrl || window.location.origin,
+      slug: slugify(draft.slug),
+      title: draft.name || 'payKA Onchain Check',
+      priceUsdc: Math.min(2.0, Math.max(0.05, Number(draft.priceUsdc) || 0.25)),
+    });
+    window.open(xUrl, '_blank', 'noopener,noreferrer');
   });
 
   // Publish live into Cloudflare KV (PAYKA_TOOLS) via POST /api/v1/plugins

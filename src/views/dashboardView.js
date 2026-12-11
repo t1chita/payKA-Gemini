@@ -19,6 +19,7 @@ import { playClick, playUnlockSuccess, playGuardrailAlert } from '../ui/soundFX.
 import {
   renderBackBarHtml,
   bindBackButton,
+  buildXShareIntentUrl,
   refreshWiredElements,
   showToast,
   copyToClipboard,
@@ -197,8 +198,11 @@ export function renderDashboardView(container, navigate, goBack) {
                       <wired-button class="js-copy-blink" data-slug="${escapeHtml(tool.slug)}" style="font-size: 11.5px;">
                         Copy Blink
                       </wired-button>
+                      <wired-button class="js-share-x-endpoint btn-ink" data-tool-id="${tool.id}" style="font-size: 11.5px;">
+                        Post on X
+                      </wired-button>
                       <wired-button class="js-open-gate btn-mint" data-tool-id="${tool.id}" style="font-size: 11.5px;">
-                        Open payka.link Gate
+                        Open Gate
                       </wired-button>
                     </div>
                   </div>
@@ -275,13 +279,29 @@ export function renderDashboardView(container, navigate, goBack) {
     });
   });
 
-  // Copy Blink link (wired to live Worker /api/actions/:slug)
+  // Copy X Share Card & Blink link (wired to live Worker /blink/:slug)
   container.querySelectorAll('.js-copy-blink').forEach((btn) => {
     btn.addEventListener('click', () => {
       const slug = btn.getAttribute('data-slug');
-      const base = getState().workerBaseUrl || window.location.origin;
-      const blinkUrl = `solana-action:${base}/api/actions/${slug}`;
-      copyToClipboard(blinkUrl, `Copied live Solana Blink URL for ${slug}!`);
+      const base = (getState().workerBaseUrl || window.location.origin).replace(/\/+$/, '');
+      const shareUrl = `${base}/blink/${slug}`;
+      copyToClipboard(shareUrl, `Copied X Blink URL (/blink/${slug})!`);
+    });
+  });
+
+  // Post endpoint directly to X with OpenGraph + Blink card
+  container.querySelectorAll('.js-share-x-endpoint').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      playClick();
+      const toolId = btn.getAttribute('data-tool-id');
+      const tool = getToolById(toolId);
+      const xUrl = buildXShareIntentUrl({
+        baseUrl: getState().workerBaseUrl || window.location.origin,
+        slug: tool.slug,
+        title: tool.name,
+        priceUsdc: tool.priceUsdc,
+      });
+      window.open(xUrl, '_blank', 'noopener,noreferrer');
     });
   });
 

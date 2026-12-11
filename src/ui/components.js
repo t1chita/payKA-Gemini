@@ -580,21 +580,46 @@ export function bindBackButton(container, goBack) {
 }
 
 /**
+ * Builds a clean, zero-emoji X (Twitter) composer URL pointing to the live /blink/:slug
+ * OpenGraph + Solana Blink landing page.
+ */
+export function buildXShareIntentUrl({
+  baseUrl,
+  slug = 'sol-rug-check',
+  title = 'Solana Token Rug Check',
+  priceUsdc = 0.25,
+  mint = '',
+  reportSummary = '',
+} = {}) {
+  const origin = (baseUrl || getState().workerBaseUrl || window.location.origin).replace(/\/+$/, '');
+  const cleanSlug = !slug || slug === 'my-endpoint' || slug === 'rug-check' ? 'sol-rug-check' : slug;
+  const shareUrl = `${origin}/blink/${encodeURIComponent(cleanSlug)}${
+    mint ? `?mint=${encodeURIComponent(mint)}` : ''
+  }`;
+  const text = reportSummary
+    ? `${reportSummary} — verified live via CoinGecko Analyst API on payKA x402:`
+    : `${title} on payKA — $${Number(priceUsdc || 0.25).toFixed(2)} USDC per verified CoinGecko check (zero subscriptions, 95% direct to creator via Solana x402):`;
+  return `https://x.com/intent/tweet?text=${encodeURIComponent(text)}&url=${encodeURIComponent(shareUrl)}`;
+}
+
+/**
  * Reusable "Plug & Play: Connect Your App, Agent, or Feed in 30 Seconds" <wired-card>
  * Used in both Seller Studio and Protocol Inspector.
  */
-export function renderPlugAndPlayHtml({ slug = 'rug-check', mint = 'DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263' } = {}) {
+export function renderPlugAndPlayHtml({ slug = 'sol-rug-check', mint = 'DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263' } = {}) {
   const state = getState();
   const baseUrl = state.workerBaseUrl || 'http://localhost:8787';
   const capVal = state.guardrails.perCallCap.toFixed(2);
+  const actionSlug =
+    !slug || slug === 'my-endpoint' || slug === 'rug-check' ? 'sol-rug-check' : slug;
   const endpointPath =
-    slug === 'sol-rug-check' || slug === 'rug-check' || slug === 'my-endpoint'
+    actionSlug === 'sol-rug-check'
       ? '/api/v1/rug-check'
-      : slug === 'why-did-it-move'
+      : actionSlug === 'why-did-it-move'
       ? '/api/v1/why-moved'
-      : slug === 'pre-trade-swap-guard'
+      : actionSlug === 'pre-trade-swap-guard'
       ? '/api/v1/swap-guard'
-      : `/api/v1/run/${slug}`;
+      : `/api/v1/run/${actionSlug}`;
 
   const mcpSnippet = JSON.stringify(
     {
@@ -626,17 +651,28 @@ const res = await fetch("${baseUrl}${endpointPath}?mint=${mint}", {
 });
 const { report } = await res.json();`;
 
-  const blinkUrl = `solana-action:${baseUrl}/api/actions/rug-check`;
+  const xShareCardUrl = `${baseUrl}/blink/${actionSlug}?mint=${mint}`;
+  const blinkUrl = `solana-action:${baseUrl}/api/actions/${actionSlug}`;
   const dialToUrl = `https://dial.to/?action=${encodeURIComponent(blinkUrl)}`;
-  const blinkSnippet = `# Direct Solana Action / Blink URL (paste into X, Discord, Phantom, or dial.to)
+  const xIntentUrl = buildXShareIntentUrl({
+    baseUrl,
+    slug: actionSlug,
+    title: 'payKA Onchain Intelligence Check',
+    priceUsdc: 0.25,
+    mint,
+  });
+  const blinkSnippet = `# X (Twitter) Share Card + Auto-Unfurling Blink URL (paste directly into any X post)
+${xShareCardUrl}
+
+# Direct Solana Action / Blink URL (Phantom, Backpack, Solflare, Discord)
 ${blinkUrl}
 
 # Shareable dial.to Blink Inspector Link
 ${dialToUrl}
 
-# Test live Action metadata & POST response locally
-curl -s "${baseUrl}/api/actions/rug-check"
-curl -s -X POST "${baseUrl}/api/actions/rug-check?mint=${mint}" \\
+# Test live Action metadata & POST response
+curl -s "${baseUrl}/api/actions/${actionSlug}"
+curl -s -X POST "${baseUrl}/api/actions/${actionSlug}?mint=${mint}" \\
   -H "Content-Type: application/json" \\
   -d '{"account":"7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU"}'`;
 
@@ -647,7 +683,7 @@ curl -s -X POST "${baseUrl}/api/actions/rug-check?mint=${mint}" \\
           <div class="flex-row">
             <svg class="sketch-icon" width="24" height="24" viewBox="0 0 20 20" data-sketch-icon="bolt"></svg>
             <div>
-              <h2 style="font-size: 30px; margin: 0;">Plug &amp; Play: Connect Your App, Agent, or Feed in 30 Seconds</h2>
+              <h2 style="font-size: 30px; margin: 0;">Plug &amp; Play: Connect Your App, Agent, or X Feed in 30 Seconds</h2>
               <div style="font-size: 13px; color: var(--ink-muted);">
                 Ready-to-paste snippets wired to <code class="mono">${escapeHtml(baseUrl)}</code> (${
     state.workerOnline ? 'Worker Online' : 'Start Worker via npm run dev:worker'
@@ -668,7 +704,7 @@ curl -s -X POST "${baseUrl}/api/actions/rug-check?mint=${mint}" \\
             2. Developers (cURL / fetch HTTP 402)
           </button>
           <button type="button" class="pill-btn js-pp-tab" data-pp-tab="blink">
-            3. X / Discord / Wallets (Solana Blink)
+            3. X / Blinks (Share Card &amp; dial.to)
           </button>
         </div>
 
@@ -676,7 +712,7 @@ curl -s -X POST "${baseUrl}/api/actions/rug-check?mint=${mint}" \\
         <div class="plug-play-panel js-pp-panel" data-pp-panel="mcp">
           <div class="flex-between flex-wrap" style="margin-bottom: 10px;">
             <span style="font-size: 13px; font-weight: 700;">
-              Paste into <code>claude_desktop_config.json</code> or Cursor MCP settings (exposes <code>payka_rug_check</code>, <code>payka_why_moved</code>, <code>payka_swap_guard</code>):
+              Paste into <code>claude_desktop_config.json</code> or Cursor MCP settings (exposes all 6 built-in CoinGecko tools + KV plugins):
             </span>
             <wired-button class="js-pp-copy btn-mint" data-pp-copy="mcp" style="font-size: 12px;">
               Copy MCP JSON
@@ -698,15 +734,20 @@ curl -s -X POST "${baseUrl}/api/actions/rug-check?mint=${mint}" \\
           <pre class="code-block js-pp-code-curl">${escapeHtml(curlSnippet)}</pre>
         </div>
 
-        <!-- Tab 3: Solana Blink URL -->
+        <!-- Tab 3: X Card & Solana Blink URL -->
         <div class="plug-play-panel js-pp-panel" data-pp-panel="blink" style="display: none;">
-          <div class="flex-between flex-wrap" style="margin-bottom: 10px;">
+          <div class="flex-between flex-wrap" style="margin-bottom: 10px; gap: 8px;">
             <span style="font-size: 13px; font-weight: 700;">
-              Solana Actions v2.2 Blink pointing to <code>/api/actions/rug-check</code> (95% direct seller payout):
+              X Summary Large Image Card + Solana Actions v2.2 Blink at <code>/blink/${escapeHtml(actionSlug)}</code> (95% direct seller payout):
             </span>
-            <wired-button class="js-pp-copy btn-mint" data-pp-copy="blink" style="font-size: 12px;">
-              Copy Blink URL &amp; Test
-            </wired-button>
+            <div class="flex-row flex-wrap" style="gap: 8px;">
+              <wired-button class="js-pp-share-x btn-ink" data-x-url="${escapeHtml(xIntentUrl)}" style="font-size: 12px;">
+                Post on X
+              </wired-button>
+              <wired-button class="js-pp-copy btn-mint" data-pp-copy="blink" style="font-size: 12px;">
+                Copy X &amp; Blink Links
+              </wired-button>
+            </div>
           </div>
           <pre class="code-block js-pp-code-blink">${escapeHtml(blinkSnippet)}</pre>
         </div>
@@ -740,7 +781,7 @@ export function bindPlugAndPlay(container) {
   const labelMap = {
     mcp: 'MCP server config JSON copied!',
     curl: 'cURL & fetch HTTP 402 flow copied!',
-    blink: 'Solana Blink URL & test snippet copied!',
+    blink: 'X Share Card & Solana Blink links copied!',
   };
 
   card.querySelectorAll('.js-pp-copy').forEach((btn) => {
@@ -750,6 +791,14 @@ export function bindPlugAndPlay(container) {
       if (codeEl) {
         copyToClipboard(codeEl.textContent || '', labelMap[key] || 'Copied!');
       }
+    });
+  });
+
+  card.querySelectorAll('.js-pp-share-x').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      playClick();
+      const url = btn.getAttribute('data-x-url');
+      if (url) window.open(url, '_blank', 'noopener,noreferrer');
     });
   });
 }

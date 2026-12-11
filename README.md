@@ -149,14 +149,18 @@ curl -s -X POST "$BASE/mcp" \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | jq '.result.tools[].name'
 ```
 
-### 5. Solana Actions / Blinks URL
-- **Blink URL:** `solana-action:https://payka-api.payka-t1chita.workers.dev/api/actions/rug-check`
+### 5. X (Twitter) Share Cards & Solana Actions / Blinks
+- **X Share Card + Auto-Unfurling Blink Landing Page:** `https://payka-api.payka-t1chita.workers.dev/blink/sol-rug-check` (works for all 6 built-in tools and every custom Cloudflare KV plugin at `/blink/<slug>?mint=<SOLANA_MINT>`)
+  - Blink-enabled wallets (Phantom, Backpack, Solflare) unfurl interactive checkout directly inside the X timeline via `/actions.json`.
+  - Standard X web/mobile feeds display a payKA sketchbook `twitter:card="summary_large_image"` preview with 1-click checkout.
+- **Direct Blink Action URL:** `solana-action:https://payka-api.payka-t1chita.workers.dev/api/actions/sol-rug-check`
 - **Discovery Rules:** `GET https://payka-api.payka-t1chita.workers.dev/actions.json`
-- **Dynamic Custom Plugin Blinks:** `GET/POST /api/actions/<your-kv-plugin-slug>`
 
 ```bash
-curl -s "$BASE/api/actions/rug-check" | jq '{title, label, links}'
-curl -s -X POST "$BASE/api/actions/rug-check?mint=$BONK" \
+curl -s "$BASE/actions.json" | jq
+curl -s "$BASE/api/actions/sol-rug-check" | jq '{title, icon, label, links}'
+curl -s "$BASE/blink/sol-rug-check?mint=$BONK" | grep -E 'twitter:|og:'
+curl -s -X POST "$BASE/api/actions/wallet-pnl-whale-flow?mint=$BONK" \
   -H "Content-Type: application/json" \
   -d '{"account":"7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU"}' | jq '{type, message}'
 ```

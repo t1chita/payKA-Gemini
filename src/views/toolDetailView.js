@@ -40,6 +40,7 @@ import {
 import {
   renderBackBarHtml,
   bindBackButton,
+  buildXShareIntentUrl,
   refreshWiredElements,
   showToast,
   copyToClipboard,
@@ -96,8 +97,9 @@ export function renderToolDetailView(container, navigate, options = {}, goBack =
     <div class="view-enter">
       <!-- History-Aware Back Bar -->
       ${renderBackBarHtml(`
-        <span class="badge mono">payka.link/${escapeHtml(tool.slug)}</span>
-        <wired-button id="detail-copy-link" style="font-size: 12px;">Copy payka.link</wired-button>
+        <span class="badge mono">/blink/${escapeHtml(tool.slug)}</span>
+        <wired-button id="detail-copy-link" style="font-size: 12px;">Copy Blink Link</wired-button>
+        <wired-button id="detail-share-x" class="btn-ink" style="font-size: 12px;">Share on X</wired-button>
       `)}
 
       <!-- Tool Header & Mint Selector Card -->
@@ -208,10 +210,26 @@ export function renderToolDetailView(container, navigate, options = {}, goBack =
   bindBackButton(container, activeGoBack || (() => navigate('explore')));
 
   container.querySelector('#detail-copy-link').addEventListener('click', () => {
-    copyToClipboard(
-      `https://payka.link/${tool.slug}?mint=${currentMintValue}`,
-      `Copied payka.link/${tool.slug}!`
-    );
+    const baseOrigin = (getState().workerBaseUrl || window.location.origin).replace(/\/+$/, '');
+    const shareUrl = `${baseOrigin}/blink/${encodeURIComponent(tool.slug)}?mint=${encodeURIComponent(currentMintValue)}`;
+    copyToClipboard(shareUrl, `Copied X Blink link (/blink/${tool.slug})!`);
+  });
+
+  container.querySelector('#detail-share-x').addEventListener('click', () => {
+    playClick();
+    const reportSummary =
+      detailPhase === 'unlocked' && currentReport
+        ? `${currentReport.token.symbol} (${currentReport.safetyScore}/100 ${currentReport.riskLabel}) | Liquidity: ${currentReport.token.liquidityDisplay} | Top 10: ${currentReport.token.top10Display}`
+        : '';
+    const xUrl = buildXShareIntentUrl({
+      baseUrl: getState().workerBaseUrl || window.location.origin,
+      slug: tool.slug,
+      title: tool.name,
+      priceUsdc: tool.priceUsdc,
+      mint: currentMintValue,
+      reportSummary,
+    });
+    window.open(xUrl, '_blank', 'noopener,noreferrer');
   });
 
   const mintInput = container.querySelector('#detail-mint-input');

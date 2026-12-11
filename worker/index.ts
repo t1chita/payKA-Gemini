@@ -16,6 +16,7 @@
  *  - GET/POST /mcp                      -> Live MCP JSON-RPC 2.0 server (dynamically registers KV plugins)
  *  - GET   /actions.json                -> Solana Actions / Blinks discovery rules
  *  - GET/POST /api/actions/:slug        -> Dynamic Solana Blinks (built-in & KV plugins)
+ *  - GET   /blink/:slug                 -> X (Twitter) Large Image Card & Blink share landing page
  *  - POST  /api/v1/telegram/webhook     -> Live Telegram Bot webhook (zero-emoji, 14 sketchbook visuals)
  *  - GET   /api/v1/telegram/status      -> Safe Telegram Bot status endpoint
  *  - POST  /api/v1/telegram/setup       -> Registers Telegram webhook & bot command menu
@@ -60,6 +61,7 @@ import {
   handleActionsJson,
   handleGetAction,
   handlePostAction,
+  handleBlinkSharePage,
 } from './actions';
 import {
   handleTelegramWebhook,
@@ -125,6 +127,7 @@ export default {
             'POST /api/v1/telegram/setup (Register Telegram webhook + commands)',
             'POST /mcp (JSON-RPC 2.0 MCP Server — 6 built-ins + dynamic KV plugins)',
             'GET  /actions.json & GET/POST /api/actions/:slug (Solana Blinks)',
+            'GET  /blink/:slug (X / OpenGraph Share Card & Blink Landing Page)',
           ],
           timestamp: new Date().toISOString(),
         });
@@ -181,7 +184,7 @@ export default {
         return await handlePatchPlugin(slug, request, env);
       }
 
-      // 3. Dynamic Solana Actions / Blinks
+      // 3. Dynamic Solana Actions / Blinks & X Share Cards
       if (path === '/actions.json' && request.method === 'GET') {
         return handleActionsJson();
       }
@@ -189,6 +192,11 @@ export default {
         const slug = decodeURIComponent(path.slice('/api/actions/'.length));
         if (request.method === 'GET') return await handleGetAction(slug, request, env);
         if (request.method === 'POST') return await handlePostAction(slug, request, env);
+      }
+      if ((path.startsWith('/blink/') || path.startsWith('/x/')) && request.method === 'GET') {
+        const prefix = path.startsWith('/blink/') ? '/blink/' : '/x/';
+        const slug = decodeURIComponent(path.slice(prefix.length));
+        return await handleBlinkSharePage(slug, request, env);
       }
 
       // 4. Live MCP JSON-RPC 2.0 Server (with dynamic KV plugins)
