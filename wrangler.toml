@@ -15,6 +15,8 @@ port = 8787
 local_protocol = "http"
 
 [vars]
-SOLANA_RPC_URL = "https://api.mainnet-beta.solana.com"
+# Dedicated Helius/QuickNode RPC URL should be stored as a Worker Secret:
+#   npx wrangler secret put SOLANA_RPC_URL
+# (Falls back safely to https://api.mainnet-beta.solana.com if unset.)
 PAYKA_TREASURY_WALLET = "7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU"
-ALLOW_DEMO_SIGNATURE = "true"
+ALLOW_DEMO_SIGNATURE = "false"

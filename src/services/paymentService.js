@@ -8,12 +8,13 @@
  */
 
 import { getState } from '../store.js';
+import { signAndSendSplitUsdcTransfer } from './solanaWallet.js';
 
 export const PAYMENT_CONFIG = {
   WORKER_BASE_URL: 'http://localhost:8787',
   NETWORK: 'solana-mainnet',
   USDC_MINT: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v',
-  PLATFORM_WALLET: 'payKA9fX...4x02',
+  PLATFORM_WALLET: '7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU',
 };
 
 /**
@@ -22,7 +23,7 @@ export const PAYMENT_CONFIG = {
 export async function probeWorkerHealth() {
   const base = getState().workerBaseUrl || PAYMENT_CONFIG.WORKER_BASE_URL;
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 2500);
+  const timer = setTimeout(() => controller.abort(), 3500);
   try {
     const res = await fetch(`${base}/health`, { signal: controller.signal });
     clearTimeout(timer);
@@ -32,6 +33,9 @@ export async function probeWorkerHealth() {
       online: Boolean(data?.ok),
       tierLabel: data?.coingecko_tier || 'Live CoinGecko API',
       allowDemoSignature: Boolean(data?.allow_demo_signature),
+      solanaNetwork: data?.solana_network || PAYMENT_CONFIG.NETWORK,
+      usdcMint: data?.usdc_mint || PAYMENT_CONFIG.USDC_MINT,
+      strictSplitVerification: Boolean(data?.strict_split_verification),
     };
   } catch {
     clearTimeout(timer);
@@ -120,19 +124,14 @@ export function buildWorkerToolUrl(tool, mint, extra = {}) {
  */
 export function evaluateGuardrails(priceUsdc, state) {
   const price = Number(priceUsdc);
-  const balance = Number(state.wallet.balanceUsdc);
+  const isRealMode = state.wallet.mode === 'real';
+  const balance = isRealMode
+    ? Number(state.wallet.realBalanceUsdc ?? 0)
+    : Number(state.wallet.balanceUsdc);
   const perCallCap = Number(state.guardrails.perCallCap);
   const dailyRemaining = Number(
     Math.max(0, state.guardrails.dailyLimit - state.guardrails.dailySpent).toFixed(2)
   );
-
-  if (balance + 1e-9 < price) {
-    return {
-      allowed: false,
-      code: 'LOW_BALANCE',
-      message: `Insufficient USDC balance ($${balance.toFixed(2)} available, need $${price.toFixed(2)}). Top up in your wallet.`,
-    };
-  }
 
   if (price > perCallCap + 1e-9) {
     return {
@@ -147,6 +146,24 @@ export function evaluateGuardrails(priceUsdc, state) {
       allowed: false,
       code: 'DAILY_CAP',
       message: `Tool price ($${price.toFixed(2)} USDC) exceeds your remaining daily budget ($${dailyRemaining.toFixed(2)} left).`,
+    };
+  }
+
+  if (isRealMode && !state.wallet.connectedReal) {
+    return {
+      allowed: false,
+      code: 'WALLET_NOT_CONNECTED',
+      message: `Connect Phantom, Solflare, or Backpack in the Wallet modal to settle $${price.toFixed(2)} real Solana USDC via x402.`,
+    };
+  }
+
+  if (balance + 1e-9 < price) {
+    return {
+      allowed: false,
+      code: 'LOW_BALANCE',
+      message: isRealMode
+        ? `Connected Solana wallet holds $${balance.toFixed(2)} USDC (need $${price.toFixed(2)} USDC). Fund your wallet or top up.`
+        : `Insufficient Demo USDC balance ($${balance.toFixed(2)} available, need $${price.toFixed(2)}). Top up in your wallet.`,
     };
   }
 
@@ -207,6 +224,10 @@ export async function requestX402Challenge(tool, mint, extra = {}) {
       'X-Payment-Token': pr.currency || 'USDC',
       'X-Payment-Amount-USDC': pr.amount || price.toFixed(2),
       'X-Payment-Recipient': pr.recipient || tool.sellerWallet,
+      'X-Payment-Platform-Wallet':
+        pr.platform_wallet ||
+        res.headers.get('X-Payment-Platform-Wallet') ||
+        PAYMENT_CONFIG.PLATFORM_WALLET,
       'X-Payment-Split':
         res.headers.get('X-Payment-Split') ||
         `95% Seller ($${sellerAmount.toFixed(4)}) / 5% payKA ($${platformAmount.toFixed(4)})`,
@@ -216,19 +237,73 @@ export async function requestX402Challenge(tool, mint, extra = {}) {
       error: 'payment_required',
       message: json.message,
       non_custodial: true,
+      network: pr.network || 'solana',
       price_usdc: price,
       seller_payout_usdc: sellerAmount,
       payka_fee_usdc: platformAmount,
       seller_wallet: pr.recipient || tool.sellerWallet,
+      platform_wallet:
+        pr.platform_wallet ||
+        res.headers.get('X-Payment-Platform-Wallet') ||
+        PAYMENT_CONFIG.PLATFORM_WALLET,
       usdc_mint: pr.usdc_mint || PAYMENT_CONFIG.USDC_MINT,
     },
   };
 }
 
 /**
- * Step 2: Prepares `PAYMENT-SIGNATURE` header for the live Worker x402 verification call.
+ * Step 2: Settles the HTTP 402 challenge using either:
+ *  - Real Solana Wallet (Phantom / Solflare / Backpack via Wallet Standard): builds, signs,
+ *    broadcasts, and confirms a real 2-instruction atomic SPL USDC transfer (95% seller + 5% payKA).
+ *  - Explicit Sandbox Demo Mode (only accepted by local Workers with ALLOW_DEMO_SIGNATURE=true).
  */
 export async function settleX402Payment(challenge, buyerWallet) {
+  const state = getState();
+  const baseUrl = state.workerBaseUrl || PAYMENT_CONFIG.WORKER_BASE_URL;
+
+  if (buyerWallet?.mode === 'real') {
+    if (!buyerWallet.connectedReal) {
+      throw new Error(
+        'Connect Phantom, Solflare, or Backpack in the Wallet dialog to sign this real Solana USDC payment.'
+      );
+    }
+
+    const txResult = await signAndSendSplitUsdcTransfer({
+      workerBaseUrl: baseUrl,
+      usdcMint: challenge.body.usdc_mint || state.workerUsdcMint || PAYMENT_CONFIG.USDC_MINT,
+      sellerWallet: challenge.body.seller_wallet,
+      platformWallet: challenge.body.platform_wallet || PAYMENT_CONFIG.PLATFORM_WALLET,
+      amountUsdc: challenge.body.price_usdc,
+      sellerUsdc: challenge.body.seller_payout_usdc,
+      platformUsdc: challenge.body.payka_fee_usdc,
+      network: challenge.body.network || state.workerSolanaNetwork || 'solana',
+    });
+
+    return {
+      endpointUrl: challenge.endpointUrl,
+      paymentSignature: txResult.signature,
+      signature: txResult.signature,
+      shortSignature: txResult.shortSignature,
+      solscanUrl: txResult.solscanUrl,
+      network: txResult.network,
+      mode: 'solana_rpc',
+      from: buyerWallet.address,
+      toSeller: challenge.body.seller_wallet,
+      toPlatform: challenge.body.platform_wallet || PAYMENT_CONFIG.PLATFORM_WALLET,
+      amountUsdc: challenge.body.price_usdc,
+      sellerPayoutUsdc: challenge.body.seller_payout_usdc,
+      paykaFeeUsdc: challenge.body.payka_fee_usdc,
+      settledAt: new Date().toISOString(),
+      challengeMs: challenge.challengeMs || 0,
+      proofHeader: {
+        'PAYMENT-SIGNATURE': txResult.signature,
+        'X-Payment-Challenge-Id': challenge.challengeId,
+        'X-Payment-Payer': buyerWallet.fullAddress || buyerWallet.address,
+      },
+    };
+  }
+
+  // Explicit Sandbox Demo Mode (rejected by locked production with ALLOW_DEMO_SIGNATURE="false")
   const nonce = Math.random().toString(36).slice(2, 10);
   const sig = `demo_tx_payka_${nonce}`;
 
@@ -239,8 +314,10 @@ export async function settleX402Payment(challenge, buyerWallet) {
     shortSignature: sig,
     solscanUrl: `https://solscan.io/tx/${encodeURIComponent(sig)}?cluster=devnet`,
     network: 'solana-devnet-demo',
+    mode: 'demo_bypass',
     from: buyerWallet.address,
     toSeller: challenge.body.seller_wallet,
+    toPlatform: challenge.body.platform_wallet || PAYMENT_CONFIG.PLATFORM_WALLET,
     amountUsdc: challenge.body.price_usdc,
     sellerPayoutUsdc: challenge.body.seller_payout_usdc,
     paykaFeeUsdc: challenge.body.payka_fee_usdc,

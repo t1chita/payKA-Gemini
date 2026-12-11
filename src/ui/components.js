@@ -15,7 +15,17 @@ import {
   getPreviousRouteLabel,
   topUpDemoWallet,
   resetDemoWallet,
+  setWalletMode,
+  setConnectedRealWallet,
+  updateRealWalletBalance,
+  clearConnectedRealWallet,
 } from '../store.js';
+import {
+  discoverSolanaWallets,
+  connectSolanaWallet,
+  disconnectSolanaWallet,
+  fetchWalletUsdcBalance,
+} from '../services/solanaWallet.js';
 import {
   playClick,
   playCoinDrop,
@@ -139,89 +149,271 @@ export function closeActiveModal() {
 }
 
 /**
- * Modal 1: Wallet & Free +$2.00 Demo USDC Top-Up Modal
+ * Modal 1: Solana Wallet (Phantom / Solflare / Backpack + Wallet Standard) & Sandbox Mode Toggle
  */
 export function openWalletModal() {
   playClick();
   const modalRoot = document.getElementById('modal-root');
-  const state = getState();
-  const left = getRemainingDailyCap();
 
-  modalRoot.innerHTML = `
-    <wired-dialog id="wallet-dialog" open>
-      <div class="modal-content">
-        <div class="modal-header">
-          <div class="flex-row">
-            <svg class="sketch-icon" width="22" height="22" viewBox="0 0 20 20" data-sketch-icon="coin"></svg>
-            <h3 class="modal-title">Demo Solana Wallet</h3>
+  const renderModalContent = () => {
+    const state = getState();
+    const left = getRemainingDailyCap();
+    const isReal = state.wallet.mode === 'real';
+    const wallets = discoverSolanaWallets();
+    const demoAllowedOnServer = Boolean(state.workerAllowDemoSignature);
+    const activeNetworkLabel = state.workerSolanaNetwork === 'solana-devnet' ? 'Solana Devnet' : 'Solana Mainnet';
+
+    const realPanelHtml = state.wallet.connectedReal
+      ? `
+        <div style="padding: 14px; border: 2px solid var(--mint-accent); border-radius: 8px; background: var(--mint-fill);">
+          <div class="flex-between flex-wrap" style="margin-bottom: 6px;">
+            <span class="badge badge-mint mono">● ${escapeHtml(state.wallet.providerName)} Connected</span>
+            <span class="mono" style="font-size: 11.5px; color: var(--mint-accent); font-weight: 700;">${escapeHtml(activeNetworkLabel)} · Live SPL USDC</span>
           </div>
-          <span class="badge badge-gold mono">Non-Custodial</span>
+          <div class="flex-between flex-wrap" style="gap: 8px;">
+            <code class="mono" style="font-size: 11.5px; font-weight: 700; word-break: break-all;">${escapeHtml(state.wallet.fullAddress)}</code>
+            <wired-button id="modal-copy-addr" style="font-size: 11.5px;">Copy</wired-button>
+          </div>
         </div>
 
-        <div class="stack-md">
-          <div style="padding: 14px; border: 2px solid var(--border-ink); border-radius: 8px; background: var(--bg-canvas);">
-            <div style="font-size: 12px; color: var(--ink-muted); margin-bottom: 4px;">Connected Solana Address</div>
-            <div class="flex-between flex-wrap">
-              <code class="mono" style="font-size: 12px; font-weight: 700; word-break: break-all;">${state.wallet.fullAddress}</code>
-              <wired-button id="modal-copy-addr" style="font-size: 11.5px;">Copy</wired-button>
-            </div>
+        <div class="grid-2" style="gap: 12px;">
+          <div style="padding: 14px; border: 2px solid var(--border-ink); border-radius: 8px; background: var(--bg-surface);">
+            <div style="font-size: 12px; color: var(--ink-muted);">Live Onchain USDC Balance</div>
+            <div id="modal-wallet-bal" class="mono" style="font-size: 26px; font-weight: 700;">$${Number(state.wallet.realBalanceUsdc || 0).toFixed(2)}</div>
+            <div style="font-size: 11.5px; color: var(--mint-accent); font-weight: 600;">Atomic 95% Seller / 5% payKA</div>
           </div>
-
-          <div class="grid-2" style="gap: 12px;">
-            <div style="padding: 14px; border: 2px solid var(--border-ink); border-radius: 8px; background: var(--mint-fill);">
-              <div style="font-size: 12px; color: var(--ink-muted);">Demo USDC Balance</div>
-              <div id="modal-wallet-bal" class="mono" style="font-size: 26px; font-weight: 700;">$${state.wallet.balanceUsdc.toFixed(2)}</div>
-              <div style="font-size: 11.5px; color: var(--mint-accent); font-weight: 600;">SPL USDC · Solana Dev/Demo</div>
-            </div>
-            <div style="padding: 14px; border: 2px solid var(--border-ink); border-radius: 8px; background: var(--gold-fill);">
-              <div style="font-size: 12px; color: var(--ink-muted);">Daily Guardrail Left</div>
-              <div class="mono" style="font-size: 26px; font-weight: 700;">$${left.toFixed(2)}</div>
-              <div style="font-size: 11.5px; color: var(--gold-accent); font-weight: 600;">Max $${state.guardrails.perCallCap.toFixed(2)}/call</div>
-            </div>
+          <div style="padding: 14px; border: 2px solid var(--border-ink); border-radius: 8px; background: var(--gold-fill);">
+            <div style="font-size: 12px; color: var(--ink-muted);">Daily Guardrail Left</div>
+            <div class="mono" style="font-size: 26px; font-weight: 700;">$${left.toFixed(2)}</div>
+            <div style="font-size: 11.5px; color: var(--gold-accent); font-weight: 600;">Max $${state.guardrails.perCallCap.toFixed(2)}/call</div>
           </div>
-
-          <p style="font-size: 13px; color: var(--ink-muted); margin: 0;">
-            <strong>Non-custodial architecture:</strong> payKA never holds deposits. Each <code>HTTP 402</code> unlock signs a direct atomic Solana USDC transfer (95% to seller wallet, 5% protocol fee).
-          </p>
         </div>
 
-        <div class="modal-footer flex-between flex-wrap">
-          <wired-button id="modal-reset-demo" style="font-size: 12px;">Reset to $2.00</wired-button>
-          <div class="flex-row">
-            <wired-button id="modal-close-wallet">Close</wired-button>
-            <wired-button id="modal-topup-usdc" class="btn-mint" elevation="2">+ $2.00 Demo USDC</wired-button>
+        <div class="flex-between flex-wrap" style="gap: 8px;">
+          <wired-button id="modal-refresh-bal" style="font-size: 12px;">Refresh Onchain USDC</wired-button>
+          <wired-button id="modal-disconnect-wallet" class="btn-coral" style="font-size: 12px;">Disconnect ${escapeHtml(state.wallet.providerName)}</wired-button>
+        </div>
+      `
+      : `
+        <div style="padding: 12px 14px; border: 2px solid var(--border-ink); border-radius: 8px; background: var(--bg-canvas);">
+          <div style="font-size: 12.5px; font-weight: 700; margin-bottom: 10px;">
+            Connect a Solana Wallet (Wallet Standard · ${escapeHtml(activeNetworkLabel)})
           </div>
+          <div class="stack-sm">
+            ${wallets
+              .map(
+                (w) => `
+              <div class="flex-between flex-wrap" style="padding: 10px 12px; border: 2px solid var(--border-ink); border-radius: 8px; background: var(--bg-surface); gap: 8px;">
+                <div class="flex-row" style="gap: 10px;">
+                  ${w.iconHtml}
+                  <div>
+                    <strong style="font-size: 13.5px;">${escapeHtml(w.name)}</strong>
+                    <div class="mono" style="font-size: 11px; color: var(--ink-muted);">
+                      ${w.installed ? `Detected (${w.kind === 'standard' ? 'Wallet Standard' : 'Injected'})` : 'Extension not detected'}
+                    </div>
+                  </div>
+                </div>
+                ${
+                  w.installed
+                    ? `<wired-button class="btn-mint js-connect-sol-wallet" data-wallet-id="${escapeHtml(w.id)}" style="font-size: 12px;">Connect</wired-button>`
+                    : `<a href="${escapeHtml(w.installUrl)}" target="_blank" rel="noopener noreferrer" class="mono" style="font-size: 12px; font-weight: 700; color: var(--mint-accent); text-decoration: underline;">Install ↗</a>`
+                }
+              </div>
+            `
+              )
+              .join('')}
+          </div>
+        </div>
+      `;
+
+    const sandboxPanelHtml = `
+      ${
+        !demoAllowedOnServer
+          ? `
+        <div style="padding: 11px 14px; border: 2px solid var(--coral-accent); border-radius: 8px; background: var(--coral-fill); font-size: 12.5px;">
+          <strong style="color: var(--coral-accent);">Production Server Locked (ALLOW_DEMO_SIGNATURE=false):</strong>
+          Demo signatures (<code>demo_tx_*</code>) are rejected on this live Worker. Switch to <strong>Real Solana Wallet</strong> above to settle live SPL USDC, or run locally with <code>ALLOW_DEMO_SIGNATURE=true</code> in <code>.dev.vars</code>.
+        </div>
+      `
+          : `
+        <div style="padding: 11px 14px; border: 2px solid var(--mint-accent); border-radius: 8px; background: var(--mint-fill); font-size: 12.5px;">
+          <strong style="color: var(--mint-accent);">Local Sandbox Bypass Enabled:</strong>
+          Connected Worker allows <code>demo_tx_*</code> signatures for local CoinGecko testing without funded USDC.
+        </div>
+      `
+      }
+
+      <div style="padding: 14px; border: 2px solid var(--border-ink); border-radius: 8px; background: var(--bg-canvas);">
+        <div style="font-size: 12px; color: var(--ink-muted); margin-bottom: 4px;">Sandbox Demo Address</div>
+        <div class="flex-between flex-wrap">
+          <code class="mono" style="font-size: 12px; font-weight: 700; word-break: break-all;">${escapeHtml(state.wallet.fullAddress)}</code>
+          <wired-button id="modal-copy-addr" style="font-size: 11.5px;">Copy</wired-button>
         </div>
       </div>
-    </wired-dialog>
-  `;
 
-  hydrateSketchIcons(modalRoot);
-  refreshWiredElements(modalRoot);
+      <div class="grid-2" style="gap: 12px;">
+        <div style="padding: 14px; border: 2px solid var(--border-ink); border-radius: 8px; background: var(--mint-fill);">
+          <div style="font-size: 12px; color: var(--ink-muted);">Demo USDC Balance</div>
+          <div id="modal-wallet-bal" class="mono" style="font-size: 26px; font-weight: 700;">$${state.wallet.balanceUsdc.toFixed(2)}</div>
+          <div style="font-size: 11.5px; color: var(--mint-accent); font-weight: 600;">Local Sandbox Only</div>
+        </div>
+        <div style="padding: 14px; border: 2px solid var(--border-ink); border-radius: 8px; background: var(--gold-fill);">
+          <div style="font-size: 12px; color: var(--ink-muted);">Daily Guardrail Left</div>
+          <div class="mono" style="font-size: 26px; font-weight: 700;">$${left.toFixed(2)}</div>
+          <div style="font-size: 11.5px; color: var(--gold-accent); font-weight: 600;">Max $${state.guardrails.perCallCap.toFixed(2)}/call</div>
+        </div>
+      </div>
+    `;
 
-  modalRoot.querySelector('#modal-copy-addr').addEventListener('click', () => {
-    copyToClipboard(state.wallet.fullAddress, 'Solana wallet address copied!');
-  });
+    modalRoot.innerHTML = `
+      <wired-dialog id="wallet-dialog" open>
+        <div class="modal-content">
+          <div class="modal-header">
+            <div class="flex-row">
+              <svg class="sketch-icon" width="22" height="22" viewBox="0 0 20 20" data-sketch-icon="coin"></svg>
+              <h3 class="modal-title">Solana x402 Wallet</h3>
+            </div>
+            <span class="badge ${demoAllowedOnServer ? 'badge-gold' : 'badge-mint'} mono">
+              ${demoAllowedOnServer ? 'Dev Bypass Open' : 'Strict Production'}
+            </span>
+          </div>
 
-  modalRoot.querySelector('#modal-topup-usdc').addEventListener('click', () => {
-    topUpDemoWallet(2.0);
-    playCoinDrop();
-    showToast('Added +$2.00 Demo USDC to 7xKX...9mPq!', 'mint');
-    const balEl = modalRoot.querySelector('#modal-wallet-bal');
-    if (balEl) balEl.textContent = `$${getState().wallet.balanceUsdc.toFixed(2)}`;
-  });
+          <div class="stack-md">
+            <div class="flex-row flex-wrap" style="gap: 8px;">
+              <wired-button id="modal-mode-real" class="${isReal ? 'btn-mint' : ''}" elevation="${isReal ? '2' : '1'}" style="font-size: 12px;">
+                ⚡ Real Solana Wallet (${escapeHtml(activeNetworkLabel)})
+              </wired-button>
+              <wired-button id="modal-mode-sandbox" class="${!isReal ? 'btn-gold' : ''}" elevation="${!isReal ? '2' : '1'}" style="font-size: 12px;">
+                🧪 Sandbox / Demo Mode
+              </wired-button>
+            </div>
 
-  modalRoot.querySelector('#modal-reset-demo').addEventListener('click', () => {
-    playClick();
-    resetDemoWallet();
-    showToast('Demo wallet reset to $2.00 USDC ($1.75 daily cap left).', 'gold');
-    closeActiveModal();
-  });
+            ${isReal ? realPanelHtml : sandboxPanelHtml}
 
-  modalRoot.querySelector('#modal-close-wallet').addEventListener('click', () => {
-    playClick();
-    closeActiveModal();
-  });
+            <p style="font-size: 12.5px; color: var(--ink-muted); margin: 0;">
+              <strong>Hardened Non-Custodial Split:</strong> Every <code>HTTP 402</code> unlock signs a single atomic 2-instruction SPL USDC transfer (<strong>95%</strong> direct to seller ATA + <strong>5%</strong> payKA fee), verified onchain with 5-minute freshness and Cloudflare KV replay protection.
+            </p>
+          </div>
+
+          <div class="modal-footer flex-between flex-wrap">
+            ${
+              !isReal
+                ? `<wired-button id="modal-reset-demo" style="font-size: 12px;">Reset to $2.00</wired-button>`
+                : `<span class="mono" style="font-size: 11.5px; color: var(--ink-muted);">Zero custody · Single-use tx sig</span>`
+            }
+            <div class="flex-row">
+              <wired-button id="modal-close-wallet">Close</wired-button>
+              ${
+                !isReal
+                  ? `<wired-button id="modal-topup-usdc" class="btn-mint" elevation="2">+ $2.00 Demo USDC</wired-button>`
+                  : ''
+              }
+            </div>
+          </div>
+        </div>
+      </wired-dialog>
+    `;
+
+    hydrateSketchIcons(modalRoot);
+    refreshWiredElements(modalRoot);
+
+    modalRoot.querySelector('#modal-mode-real')?.addEventListener('click', () => {
+      playClick();
+      setWalletMode('real');
+      renderModalContent();
+    });
+
+    modalRoot.querySelector('#modal-mode-sandbox')?.addEventListener('click', () => {
+      playClick();
+      setWalletMode('sandbox');
+      renderModalContent();
+    });
+
+    modalRoot.querySelectorAll('.js-connect-sol-wallet').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        playClick();
+        const walletId = btn.dataset.walletId;
+        btn.setAttribute('disabled', 'true');
+        btn.textContent = 'Connecting...';
+        try {
+          const connected = await connectSolanaWallet(walletId);
+          let liveBal = 0;
+          try {
+            const st = getState();
+            liveBal = await fetchWalletUsdcBalance(
+              st.workerBaseUrl,
+              connected.fullAddress,
+              st.workerUsdcMint
+            );
+          } catch (balErr) {
+            console.warn('[payKA balance lookup warning]', balErr);
+          }
+          setConnectedRealWallet({ ...connected, balanceUsdc: liveBal });
+          playCoinDrop();
+          showToast(
+            `Connected ${connected.providerName} (${connected.shortAddress}) · $${liveBal.toFixed(2)} USDC`,
+            'mint'
+          );
+          renderModalContent();
+        } catch (err) {
+          playGuardrailAlert();
+          showToast(err instanceof Error ? err.message : 'Wallet connection canceled.', 'coral', 4500);
+          renderModalContent();
+        }
+      });
+    });
+
+    modalRoot.querySelector('#modal-refresh-bal')?.addEventListener('click', async () => {
+      playClick();
+      const st = getState();
+      try {
+        const bal = await fetchWalletUsdcBalance(
+          st.workerBaseUrl,
+          st.wallet.fullAddress,
+          st.workerUsdcMint
+        );
+        updateRealWalletBalance(bal);
+        showToast(`Refreshed onchain balance: $${bal.toFixed(2)} USDC`, 'mint');
+        renderModalContent();
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Failed to refresh USDC balance.', 'coral');
+      }
+    });
+
+    modalRoot.querySelector('#modal-disconnect-wallet')?.addEventListener('click', async () => {
+      playClick();
+      await disconnectSolanaWallet();
+      clearConnectedRealWallet();
+      showToast('Disconnected Solana wallet.', 'gold');
+      renderModalContent();
+    });
+
+    modalRoot.querySelector('#modal-copy-addr')?.addEventListener('click', () => {
+      copyToClipboard(getState().wallet.fullAddress, 'Solana wallet address copied!');
+    });
+
+    modalRoot.querySelector('#modal-topup-usdc')?.addEventListener('click', () => {
+      topUpDemoWallet(2.0);
+      playCoinDrop();
+      showToast('Added +$2.00 Demo USDC to sandbox wallet!', 'mint');
+      const balEl = modalRoot.querySelector('#modal-wallet-bal');
+      if (balEl) balEl.textContent = `$${getState().wallet.balanceUsdc.toFixed(2)}`;
+    });
+
+    modalRoot.querySelector('#modal-reset-demo')?.addEventListener('click', () => {
+      playClick();
+      resetDemoWallet();
+      showToast('Sandbox wallet reset to $2.00 USDC.', 'gold');
+      closeActiveModal();
+    });
+
+    modalRoot.querySelector('#modal-close-wallet')?.addEventListener('click', () => {
+      playClick();
+      closeActiveModal();
+    });
+  };
+
+  renderModalContent();
 }
 
 /**

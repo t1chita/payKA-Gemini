@@ -364,9 +364,9 @@ export function renderHomeView(container, navigate) {
     if (sandboxUnlocking) return;
     const guard = evaluateGuardrails(rugTool.priceUsdc, getState());
     if (!guard.allowed) {
-      if (guard.code === 'LOW_BALANCE') {
+      if (guard.code === 'LOW_BALANCE' || guard.code === 'WALLET_NOT_CONNECTED') {
         playGuardrailAlert();
-        showToast(guard.message, 'coral');
+        showToast(guard.message, guard.code === 'WALLET_NOT_CONNECTED' ? 'gold' : 'coral');
         openWalletModal();
       } else {
         openSpendCapModal({

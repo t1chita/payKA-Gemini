@@ -307,9 +307,9 @@ export function renderToolDetailView(container, navigate, options = {}, goBack =
     unlockBtn.addEventListener('click', () => {
       const latestGuard = evaluateGuardrails(tool.priceUsdc, getState());
       if (!latestGuard.allowed) {
-        if (latestGuard.code === 'LOW_BALANCE') {
+        if (latestGuard.code === 'LOW_BALANCE' || latestGuard.code === 'WALLET_NOT_CONNECTED') {
           playGuardrailAlert();
-          showToast(latestGuard.message, 'coral');
+          showToast(latestGuard.message, latestGuard.code === 'WALLET_NOT_CONNECTED' ? 'gold' : 'coral');
           openWalletModal();
         } else {
           openSpendCapModal({

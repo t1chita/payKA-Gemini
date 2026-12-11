@@ -1,7 +1,14 @@
 # Copy this file to .dev.vars for local Cloudflare Worker development (`npx wrangler dev --port 8787`).
-# NEVER commit .dev.vars — it is ignored by .gitignore.
+# NEVER commit .dev.vars — it is ignored by .gitignore and .assetsignore.
 
-COINGECKO_API_KEY=your_key_here
-SOLANA_RPC_URL=https://api.mainnet-beta.solana.com
+COINGECKO_API_KEY=your_coingecko_pro_or_demo_key_here
+
+# For production, store your dedicated Helius or QuickNode RPC URL as a Worker Secret:
+#   npx wrangler secret put SOLANA_RPC_URL
+SOLANA_RPC_URL=https://mainnet.helius-rpc.com/?api-key=your_helius_key_here
+
 PAYKA_TREASURY_WALLET=7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU
+
+# Production wrangler.toml sets ALLOW_DEMO_SIGNATURE="false" (strict fail-closed Solana USDC).
+# Keep "true" ONLY inside local .dev.vars when testing locally without funded Mainnet USDC.
 ALLOW_DEMO_SIGNATURE=true

@@ -41,10 +41,16 @@ import {
   WorkerEnv,
   CORS_HEADERS,
   DEFAULT_SELLER_WALLET,
+  MAX_TX_AGE_SECONDS,
   jsonResponse,
   extractPaymentSignature,
   verifyPaymentSignature,
   buildPaymentReceiptHeaders,
+  getSolanaRpcUrl,
+  fetchSolanaRpcWithFallback,
+  getExpectedUsdcMint,
+  isDevnetRpc,
+  isDemoSignatureAllowed,
 } from './solana402';
 import { handleMcpRequest } from './mcp';
 import {
@@ -70,19 +76,34 @@ export default {
       // 1. Health & Discovery
       if (path === '/health') {
         const customPlugins = await listCustomPlugins(env);
+        const rpcUrl = getSolanaRpcUrl(env);
+        const isCustomRpc =
+          Boolean(env.SOLANA_RPC_URL) &&
+          !rpcUrl.includes('api.mainnet-beta.solana.com') &&
+          !rpcUrl.includes('solana-rpc.publicnode.com') &&
+          !rpcUrl.includes('api.devnet.solana.com');
         return jsonResponse({
           ok: true,
           service: 'payKA Unified x402 Worker',
-          version: '1.1.0',
+          version: '1.2.0',
           origin: url.origin,
           kv_bound: Boolean(env.PAYKA_TOOLS),
           custom_plugins_count: customPlugins.length,
           coingecko_tier: getCoinGeckoTierLabel(env),
-          allow_demo_signature: (env.ALLOW_DEMO_SIGNATURE ?? 'true').toLowerCase() !== 'false',
+          solana_network: isDevnetRpc(env) ? 'solana-devnet' : 'solana-mainnet',
+          usdc_mint: getExpectedUsdcMint(env),
+          custom_solana_rpc_secret: isCustomRpc,
+          allow_demo_signature: isDemoSignatureAllowed(env),
+          strict_split_verification: true,
+          max_tx_age_seconds: MAX_TX_AGE_SECONDS,
+          replay_protection: Boolean(env.PAYKA_TOOLS)
+            ? 'Cloudflare KV (used_sig:<tx>, 7d TTL)'
+            : 'In-memory isolate fallback',
           non_custodial_split: '95% Seller / 5% payKA',
           endpoints: [
             'GET  /api/v1/plugins',
             'POST /api/v1/plugins',
+            'POST /api/v1/solana-rpc (whitelisted wallet tx helper)',
             'GET  /api/v1/run/:slug?mint=<SOLANA_MINT>',
             'GET  /api/v1/rug-check?mint=<SOLANA_MINT> ($0.25 USDC)',
             'GET  /api/v1/why-moved?mint=<SOLANA_MINT> ($0.10 USDC)',
@@ -90,10 +111,51 @@ export default {
             'GET  /api/v1/new-pool-scout?mint=<SOLANA_MINT> ($0.15 USDC)',
             'GET  /api/v1/dao-treasury?mint=<SOLANA_MINT> ($0.50 USDC)',
             'GET  /api/v1/whale-flow?mint=<SOLANA_MINT> ($0.20 USDC)',
-            'POST /mcp (JSON-RPC 2.0 MCP Server + dynamic KV plugins)',
+            'POST /mcp (JSON-RPC 2.0 MCP Server — 6 built-ins + dynamic KV plugins)',
             'GET  /actions.json & GET/POST /api/actions/:slug (Solana Blinks)',
           ],
           timestamp: new Date().toISOString(),
+        });
+      }
+
+      // 1b. Whitelisted Solana RPC Proxy for Browser Wallets (keeps Helius/QuickNode secret server-side)
+      if (path === '/api/v1/solana-rpc' && request.method === 'POST') {
+        const ALLOWED_RPC_METHODS = new Set([
+          'getLatestBlockhash',
+          'getAccountInfo',
+          'getTokenAccountsByOwner',
+          'sendTransaction',
+          'getSignatureStatuses',
+        ]);
+        let body: { jsonrpc?: string; id?: unknown; method?: string; params?: unknown[] };
+        try {
+          body = (await request.json()) as any;
+        } catch {
+          return jsonResponse({ error: 'invalid_json', message: 'Expected valid JSON-RPC body.' }, 400);
+        }
+        if (!body?.method || !ALLOWED_RPC_METHODS.has(body.method)) {
+          return jsonResponse(
+            {
+              error: 'rpc_method_not_allowed',
+              message: `Method "${body?.method || ''}" is not permitted on /api/v1/solana-rpc.`,
+              allowed_methods: Array.from(ALLOWED_RPC_METHODS),
+            },
+            403
+          );
+        }
+        const upstream = await fetchSolanaRpcWithFallback(env, {
+          jsonrpc: '2.0',
+          id: body.id ?? 1,
+          method: body.method,
+          params: Array.isArray(body.params) ? body.params : [],
+        });
+        const text = await upstream.text();
+        return new Response(text, {
+          status: upstream.status,
+          headers: {
+            'Content-Type': 'application/json; charset=utf-8',
+            ...CORS_HEADERS,
+          },
         });
       }
 

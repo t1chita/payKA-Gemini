@@ -65,7 +65,13 @@ function syncGlobalHeader() {
 
   const walletBtn = document.getElementById('wallet-btn');
   if (walletBtn) {
-    walletBtn.textContent = `${state.wallet.address} · $${state.wallet.balanceUsdc.toFixed(2)} USDC`;
+    if (state.wallet.mode === 'real') {
+      walletBtn.textContent = state.wallet.connectedReal
+        ? `${state.wallet.providerName} · ${state.wallet.address} · $${Number(state.wallet.realBalanceUsdc || 0).toFixed(2)}`
+        : 'Connect Solana Wallet';
+    } else {
+      walletBtn.textContent = `Demo · ${state.wallet.address} · $${state.wallet.balanceUsdc.toFixed(2)}`;
+    }
   }
 
   // Keep <wired-tabs> active highlight synchronized with current route

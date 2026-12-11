@@ -118,7 +118,7 @@ const BASE_TOOLS = [
       '/onchain/networks/solana/pools/{pool}/ohlcv/day',
     ],
     badge: 'Deep Audit',
-    mcpReady: false,
+    mcpReady: true,
     paused: false,
     ownedByUser: false,
   },
@@ -174,11 +174,19 @@ function createFreshState() {
     workerOnline: false,
     workerBaseUrl: resolveApiBaseUrl(),
     workerTierLabel: 'Checking live Worker...',
+    workerAllowDemoSignature: false,
+    workerSolanaNetwork: 'solana-mainnet',
+    workerUsdcMint: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v',
     wallet: {
+      mode: 'real', // 'real' (Phantom/Solflare/Backpack) | 'sandbox' (local demo_tx_*)
+      connectedReal: false,
+      providerId: null,
+      providerName: null,
       address: TREASURY_WALLET_SHORT,
       fullAddress: TREASURY_WALLET_FULL,
       balanceUsdc: 2.0,
-      demoMode: true,
+      realBalanceUsdc: 0.0,
+      demoMode: false,
     },
     guardrails: {
       perCallCap: 0.25,
@@ -351,10 +359,73 @@ export function toggleSound() {
   return state.soundEnabled;
 }
 
-export function setWorkerStatus({ online, tierLabel }) {
+export function setWorkerStatus({ online, tierLabel, allowDemoSignature, solanaNetwork, usdcMint }) {
   state.workerOnline = Boolean(online);
   if (tierLabel) state.workerTierLabel = tierLabel;
+  if (typeof allowDemoSignature === 'boolean') {
+    state.workerAllowDemoSignature = allowDemoSignature;
+    // Auto-select real wallet mode when production locks out demo_tx_* unless user explicitly connected/switched
+    if (!allowDemoSignature && !state.wallet.connectedReal) {
+      state.wallet.mode = 'real';
+      state.wallet.demoMode = false;
+    } else if (allowDemoSignature && !state.wallet.connectedReal && !localStorage.getItem('payka_wallet_mode_pref')) {
+      state.wallet.mode = 'sandbox';
+      state.wallet.demoMode = true;
+    }
+  }
+  if (solanaNetwork) state.workerSolanaNetwork = solanaNetwork;
+  if (usdcMint) state.workerUsdcMint = usdcMint;
   notify('workerStatus');
+}
+
+export function setWalletMode(mode) {
+  const clean = mode === 'sandbox' ? 'sandbox' : 'real';
+  state.wallet.mode = clean;
+  state.wallet.demoMode = clean === 'sandbox';
+  if (clean === 'sandbox') {
+    state.wallet.address = TREASURY_WALLET_SHORT;
+    state.wallet.fullAddress = TREASURY_WALLET_FULL;
+  } else if (state.wallet.connectedReal && state.wallet.realFullAddress) {
+    state.wallet.address = state.wallet.realShortAddress;
+    state.wallet.fullAddress = state.wallet.realFullAddress;
+  }
+  try {
+    localStorage.setItem('payka_wallet_mode_pref', clean);
+  } catch {
+    // ignore
+  }
+  notify('wallet');
+}
+
+export function setConnectedRealWallet({ providerId, providerName, fullAddress, shortAddress, balanceUsdc }) {
+  state.wallet.mode = 'real';
+  state.wallet.demoMode = false;
+  state.wallet.connectedReal = true;
+  state.wallet.providerId = providerId;
+  state.wallet.providerName = providerName;
+  state.wallet.realFullAddress = fullAddress;
+  state.wallet.realShortAddress = shortAddress;
+  state.wallet.fullAddress = fullAddress;
+  state.wallet.address = shortAddress;
+  state.wallet.realBalanceUsdc = Number(Number(balanceUsdc || 0).toFixed(4));
+  notify('wallet');
+}
+
+export function updateRealWalletBalance(balanceUsdc) {
+  state.wallet.realBalanceUsdc = Number(Number(balanceUsdc || 0).toFixed(4));
+  notify('wallet');
+}
+
+export function clearConnectedRealWallet() {
+  state.wallet.connectedReal = false;
+  state.wallet.providerId = null;
+  state.wallet.providerName = null;
+  state.wallet.realFullAddress = null;
+  state.wallet.realShortAddress = null;
+  state.wallet.realBalanceUsdc = 0.0;
+  state.wallet.address = TREASURY_WALLET_SHORT;
+  state.wallet.fullAddress = TREASURY_WALLET_FULL;
+  notify('wallet');
 }
 
 export function topUpDemoWallet(amount = 2.0) {
@@ -386,7 +457,11 @@ export function updateGuardrails(perCallCap, dailyLimit) {
 
 export function recordUnlock({ tool, report, settlement, trace }) {
   const cost = Number(tool.priceUsdc);
-  state.wallet.balanceUsdc = Math.max(0, Number((state.wallet.balanceUsdc - cost).toFixed(2)));
+  if (state.wallet.mode === 'real' && state.wallet.connectedReal) {
+    state.wallet.realBalanceUsdc = Math.max(0, Number((state.wallet.realBalanceUsdc - cost).toFixed(4)));
+  } else {
+    state.wallet.balanceUsdc = Math.max(0, Number((state.wallet.balanceUsdc - cost).toFixed(2)));
+  }
   state.guardrails.dailySpent = Number((state.guardrails.dailySpent + cost).toFixed(2));
 
   const targetTool = state.tools.find((t) => t.id === tool.id);
