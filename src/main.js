@@ -15,7 +15,6 @@ import {
   findToolBySlugOrId,
 } from './store.js';
 import { probeWorkerHealth, fetchRemotePlugins } from './services/paymentService.js';
-import { drawHeaderLogoCoin } from './ui/roughGraphics.js';
 import { clearAnnotations } from './ui/annotations.js';
 import { playClick } from './ui/soundFX.js';
 import { openWalletModal, showToast, refreshWiredElements } from './ui/components.js';
@@ -156,9 +155,6 @@ export function goBack() {
  * Initializes persistent header graphics, listeners, and mounts the default Home view.
  */
 function bootstrap() {
-  // Draw Rough.js vending-coin icon in global header
-  drawHeaderLogoCoin(document.getElementById('header-logo-coin'));
-
   // Brand logo click -> Home
   const brandTrigger = document.getElementById('brand-home-trigger');
   if (brandTrigger) {

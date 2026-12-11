@@ -399,6 +399,7 @@ export async function handleBlinkSharePage(
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>${escapeHtml(ogTitle)}</title>
+  <link rel="icon" type="image/svg+xml" href="${escapeHtml(baseOrigin)}/assets/payka-mark.svg" />
   <meta name="description" content="${escapeHtml(ogDescription)}" />
 
   <meta property="og:type" content="website" />
@@ -494,7 +495,7 @@ export async function handleBlinkSharePage(
       </div>
 
       <div class="foot">
-        <span>payKA — Pay per answer, not per month</span>
+        <span style="display:inline-flex;align-items:center;gap:7px;"><img src="${escapeHtml(baseOrigin)}/assets/payka-mark.svg" width="20" height="20" alt="payKA" /><strong>payKA</strong> — Pay per answer, not per month</span>
         <span>Powered by CoinGecko Analyst API v3 &amp; Solana x402</span>
       </div>
     </section>

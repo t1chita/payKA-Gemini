@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="640" viewBox="192 174 640 640" role="img" aria-label="payKA monogram">
+  <!-- Hard, unblurred offset shadow -->
+  <path d="M301 192 H708 Q790 192 790 274 V700 Q790 782 708 782 H301 Q219 782 219 700 V274 Q219 192 301 192Z" fill="#1A1A1A" transform="translate(17 18)"/>
+  <!-- Hand-drawn mint rounded square badge -->
+  <path d="M300 190 C276 190 254 197 239 214 C223 230 216 251 216 277 L216 695 C216 721 223 743 240 759 C256 775 278 782 303 782 L706 782 C732 782 753 775 769 759 C785 743 792 721 792 695 L792 277 C792 251 785 230 769 214 C753 198 731 190 705 190 Z" fill="#14F195" stroke="#1A1A1A" stroke-width="12" stroke-linejoin="round"/>
+  <!-- p bowl and stem -->
+  <path d="M344 650 L344 355 C344 333 362 315 384 315 L448 315 C507 315 548 354 548 411 C548 467 507 507 448 507 L403 507" fill="none" stroke="#1A1A1A" stroke-width="34" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- K stem interlocks through the p -->
+  <path d="M563 315 L563 650 M563 493 L675 345 M563 493 L685 650" fill="none" stroke="#1A1A1A" stroke-width="34" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Coin slot cut into the K's vertical stem -->
+  <path d="M547 414 H579" stroke="#FAF8F5" stroke-width="13" stroke-linecap="round"/>
+  <!-- Small coin sliding into the slot -->
+  <circle cx="529" cy="414" r="25" fill="#FFD166" stroke="#1A1A1A" stroke-width="7"/>
+  <path d="M529 401 V427 M522 407 C522 403 525 401 529 401 C533 401 536 403 536 407 C536 411 533 413 529 414 C525 415 522 417 522 421 C522 425 525 427 529 427 C533 427 536 425 536 421" fill="none" stroke="#1A1A1A" stroke-width="2.5" stroke-linecap="round"/>
+</svg>
