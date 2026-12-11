@@ -1446,20 +1446,39 @@ export async function processTelegramUpdate(
 // 9. Live Telegram Bot API HTTP Transport & Worker Route Handlers
 // ---------------------------------------------------------------------------
 
+function normalizeBotToken(raw: string | undefined): string {
+  const cleaned = (raw || '').trim().replace(/^["']|["']$/g, '').trim();
+  if (/^bot\d+:/i.test(cleaned)) {
+    return cleaned.slice(3);
+  }
+  return cleaned;
+}
+
+function isValidBotTokenFormat(token: string): boolean {
+  return /^\d{6,15}:[A-Za-z0-9_-]{25,}$/.test(token);
+}
+
 async function callTelegramApi(
   token: string,
   method: string,
   payload: Record<string, unknown>
 ): Promise<{ ok: boolean; status: number; body?: unknown }> {
-  const res = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
+  const cleanToken = normalizeBotToken(token);
+  const res = await fetch(`https://api.telegram.org/bot${cleanToken}/${method}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
   });
+  const rawText = await res.text();
   let body: unknown = null;
   try {
-    body = await res.json();
-  } catch {}
+    body = JSON.parse(rawText);
+  } catch {
+    body = {
+      http_status: res.status,
+      non_json_response: rawText.slice(0, 180),
+    };
+  }
   return { ok: res.ok, status: res.status, body };
 }
 
@@ -1469,10 +1488,12 @@ async function callTelegramApi(
 export function handleTelegramStatus(request: Request, env: WorkerEnv): Response {
   const url = new URL(request.url);
   const baseUrl = getBaseUrl(env, url.origin);
+  const cleanToken = normalizeBotToken(env.TELEGRAM_BOT_TOKEN);
   return jsonResponse({
     ok: true,
     service: 'payKA Telegram Bot Webhook',
-    bot_token_configured: Boolean((env.TELEGRAM_BOT_TOKEN || '').trim()),
+    bot_token_configured: Boolean(cleanToken),
+    bot_token_format_valid: isValidBotTokenFormat(cleanToken),
     webhook_secret_configured: Boolean((env.TELEGRAM_WEBHOOK_SECRET || '').trim()),
     webhook_url: `${baseUrl}/api/v1/telegram/webhook`,
     mini_app_url: `${baseUrl}/?tg=1`,
@@ -1553,13 +1574,24 @@ export async function handleTelegramWebhook(request: Request, env: WorkerEnv): P
  * POST /api/v1/telegram/setup — Registers webhook URL & zero-emoji slash command menu with Telegram.
  */
 export async function handleTelegramSetup(request: Request, env: WorkerEnv): Promise<Response> {
-  const token = (env.TELEGRAM_BOT_TOKEN || '').trim();
+  const token = normalizeBotToken(env.TELEGRAM_BOT_TOKEN);
   if (!token) {
     return jsonResponse(
       {
         ok: false,
         error: 'missing_bot_token',
         message: 'Set TELEGRAM_BOT_TOKEN via `npx wrangler secret put TELEGRAM_BOT_TOKEN` first.',
+      },
+      400
+    );
+  }
+  if (!isValidBotTokenFormat(token)) {
+    return jsonResponse(
+      {
+        ok: false,
+        error: 'invalid_bot_token_format',
+        message:
+          'TELEGRAM_BOT_TOKEN does not match BotFather format (expected <digits>:<token>, e.g. 7123456789:AAH...). Re-upload via `npx wrangler secret put TELEGRAM_BOT_TOKEN`.',
       },
       400
     );
