@@ -2,6 +2,10 @@ name = "payka-api"
 main = "worker/index.ts"
 compatibility_date = "2025-01-15"
 
+routes = [
+  { pattern = "payka.strelf.com", custom_domain = true }
+]
+
 [assets]
 directory = "./"
 binding = "ASSETS"
@@ -18,5 +22,6 @@ local_protocol = "http"
 # Dedicated Helius/QuickNode RPC URL should be stored as a Worker Secret:
 #   npx wrangler secret put SOLANA_RPC_URL
 # (Falls back safely to https://api.mainnet-beta.solana.com if unset.)
+PUBLIC_BASE_URL = "https://payka.strelf.com"
 PAYKA_TREASURY_WALLET = "7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU"
 ALLOW_DEMO_SIGNATURE = "false"

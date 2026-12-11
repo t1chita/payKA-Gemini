@@ -2,7 +2,7 @@
 
 > **Hackathon Authenticity Statement:** **payKA** was built completely fresh from **December 1 onward** specifically for the **CoinGecko + Solana AI Agents Hackathon** (zero pre-existing codebase, zero dummy/mock data).
 
-**Live Unified Production Deployment:** **`https://payka-api.payka-t1chita.workers.dev`**  
+**Live Unified Production Deployment:** **`https://payka.strelf.com`**  
 *(Single Cloudflare Worker serving both the tactile frontend UI and all live CoinGecko Analyst API v3, HTTP 402, KV plugin, MCP, and Solana Blink endpoints on the same origin.)*
 
 ---
@@ -26,7 +26,7 @@ flowchart LR
         BLINK["X / Discord / Phantom<br/>(Solana Actions v2.2 Blink)"]
     end
 
-    subgraph CF["Unified Cloudflare Worker (payka-api.payka-t1chita.workers.dev)"]
+    subgraph CF["Unified Cloudflare Worker (payka.strelf.com)"]
         ASSETS["Workers Static Assets (./)<br/>index.html · styles/ · src/"]
         GATE["worker/solana402.ts<br/>HTTP 402 PAYMENT-REQUIRED + Solana RPC Verify"]
         CG["worker/coingecko.ts<br/>6 Live CoinGecko Analyst API v3 Pipelines"]
@@ -80,7 +80,7 @@ Open **`http://localhost:8787`** — one single command serves the entire fronte
 
 Set `BASE` to either the live production deployment or local dev:
 ```bash
-export BASE="https://payka-api.payka-t1chita.workers.dev"
+export BASE="https://payka.strelf.com"
 # or locally: export BASE="http://localhost:8787"
 export BONK="DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263"
 ```
@@ -133,7 +133,7 @@ curl -s "$BASE/api/v1/run/sol-whale-radar?mint=$BONK" \
   "mcpServers": {
     "payka": {
       "transport": "streamable-http",
-      "url": "https://payka-api.payka-t1chita.workers.dev/mcp",
+      "url": "https://payka.strelf.com/mcp",
       "headers": {
         "X-Wallet-Spend-Cap": "0.25",
         "PAYMENT-SIGNATURE": "demo_tx_mcp_agent_001"
@@ -150,11 +150,11 @@ curl -s -X POST "$BASE/mcp" \
 ```
 
 ### 5. X (Twitter) Share Cards & Solana Actions / Blinks
-- **X Share Card + Auto-Unfurling Blink Landing Page:** `https://payka-api.payka-t1chita.workers.dev/blink/sol-rug-check` (works for all 6 built-in tools and every custom Cloudflare KV plugin at `/blink/<slug>?mint=<SOLANA_MINT>`)
+- **X Share Card + Auto-Unfurling Blink Landing Page:** `https://payka.strelf.com/blink/sol-rug-check` (works for all 6 built-in tools and every custom Cloudflare KV plugin at `/blink/<slug>?mint=<SOLANA_MINT>`)
   - Blink-enabled wallets (Phantom, Backpack, Solflare) unfurl interactive checkout directly inside the X timeline via `/actions.json`.
   - Standard X web/mobile feeds display a payKA sketchbook `twitter:card="summary_large_image"` preview with 1-click checkout.
-- **Direct Blink Action URL:** `solana-action:https://payka-api.payka-t1chita.workers.dev/api/actions/sol-rug-check`
-- **Discovery Rules:** `GET https://payka-api.payka-t1chita.workers.dev/actions.json`
+- **Direct Blink Action URL:** `solana-action:https://payka.strelf.com/api/actions/sol-rug-check`
+- **Discovery Rules:** `GET https://payka.strelf.com/actions.json`
 
 ```bash
 curl -s "$BASE/actions.json" | jq
@@ -168,8 +168,8 @@ curl -s -X POST "$BASE/api/actions/wallet-pnl-whale-flow?mint=$BONK" \
 ### 6. Telegram Bot & Telegram Mini App (Zero-Emoji, 14 Sketchbook Visuals)
 The unified Cloudflare Worker natively hosts the **payKA Telegram Bot** (`worker/telegram.ts`), 14 design-system-aligned sketchbook visual cards (`/assets/tg/*.png`), per-chat Spend-Cap Guardrails in Cloudflare KV, and deep-linked Telegram Mini App checkout (`/?tg=1&tool=<slug>&mint=<mint>`).
 
-- **Webhook Endpoint:** `POST https://payka-api.payka-t1chita.workers.dev/api/v1/telegram/webhook`
-- **Status Endpoint:** `GET https://payka-api.payka-t1chita.workers.dev/api/v1/telegram/status`
+- **Webhook Endpoint:** `POST https://payka.strelf.com/api/v1/telegram/webhook`
+- **Status Endpoint:** `GET https://payka.strelf.com/api/v1/telegram/status`
 - **Bot Commands:** `/start`, `/tools`, `/check <mint|ticker>`, `/pay <tx_sig>`, `/cap [per_call] [daily]`, `/receipts`, `/sell`, `/help`
 - **Connect your `@BotFather` token in 2 commands:**
 ```bash
@@ -178,7 +178,7 @@ npx wrangler secret put TELEGRAM_BOT_TOKEN
 npx wrangler secret put TELEGRAM_WEBHOOK_SECRET
 
 # 2. Register the webhook URL and command menu automatically
-curl -X POST "https://payka-api.payka-t1chita.workers.dev/api/v1/telegram/setup" \
+curl -X POST "https://payka.strelf.com/api/v1/telegram/setup" \
   -H "X-Telegram-Setup-Secret: <your_webhook_secret>"
 ```
 

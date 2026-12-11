@@ -262,7 +262,7 @@ function truncateText(text: string, maxLen: number): string {
 }
 
 function getBaseUrl(env: WorkerEnv, origin: string): string {
-  return (env.PUBLIC_BASE_URL || origin || 'https://payka-api.payka-t1chita.workers.dev').replace(/\/+$/, '');
+  return (env.PUBLIC_BASE_URL || origin || 'https://payka.strelf.com').replace(/\/+$/, '');
 }
 
 function buildVisualUrl(visualKey: TelegramVisualKey, baseUrl: string): string {
