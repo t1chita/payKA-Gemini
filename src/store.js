@@ -588,6 +588,18 @@ export function setInspectorEmptySellerPreview(flag) {
   notify('inspector');
 }
 
+export function findToolBySlugOrId(identifier) {
+  if (!identifier) return null;
+  const key = String(identifier).trim().toLowerCase();
+  return (
+    state.tools.find(
+      (t) =>
+        String(t.id || '').toLowerCase() === key ||
+        String(t.slug || '').toLowerCase() === key
+    ) || null
+  );
+}
+
 export function getToolById(toolId) {
-  return state.tools.find((t) => t.id === toolId) || state.tools[0];
+  return findToolBySlugOrId(toolId) || state.tools[0];
 }

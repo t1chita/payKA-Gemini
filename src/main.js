@@ -11,6 +11,7 @@ import {
   toggleSound,
   setWorkerStatus,
   mergeRemotePlugins,
+  findToolBySlugOrId,
 } from './store.js';
 import { probeWorkerHealth, fetchRemotePlugins } from './services/paymentService.js';
 import { drawHeaderLogoCoin } from './ui/roughGraphics.js';
@@ -267,9 +268,80 @@ function bootstrap() {
     syncGlobalHeader();
   });
 
+  // Telegram Mini App detection & deep-link routing (`?tg=1&view=...` or `?tg=1&tool=<slug>&mint=<mint>`)
+  const params = new URLSearchParams(window.location.search);
+  const isTelegramContext =
+    params.get('tg') === '1' || Boolean(window.Telegram?.WebApp?.initData);
+  const deepView = params.get('view');
+  const deepTool = params.get('tool');
+  const deepMint = params.get('mint');
+
+  if (isTelegramContext) {
+    document.body.classList.add('tg-mini-app');
+    if (window.Telegram?.WebApp) {
+      try {
+        window.Telegram.WebApp.ready();
+        window.Telegram.WebApp.expand();
+      } catch {}
+    } else if (params.get('tg') === '1') {
+      // Load Telegram WebApp SDK non-blockingly only when opened from Telegram
+      const sdk = document.createElement('script');
+      sdk.src = 'https://telegram.org/js/telegram-web-app.js';
+      sdk.async = true;
+      sdk.onload = () => {
+        try {
+          window.Telegram?.WebApp?.ready();
+          window.Telegram?.WebApp?.expand();
+        } catch {}
+      };
+      document.head.appendChild(sdk);
+    }
+
+    const headerEl = document.querySelector('.global-header');
+    if (headerEl && !document.getElementById('tg-miniapp-bar')) {
+      const bar = document.createElement('div');
+      bar.id = 'tg-miniapp-bar';
+      bar.className = 'tg-miniapp-bar';
+      bar.innerHTML = `
+        <div class="tg-miniapp-bar-inner">
+          <span class="mono">payKA Telegram Mini App  |  Non-Custodial Solana x402 Checkout</span>
+          <button type="button" id="tg-close-btn" class="tg-close-btn mono">Return to Chat</button>
+        </div>
+      `;
+      headerEl.insertAdjacentElement('afterend', bar);
+      bar.querySelector('#tg-close-btn')?.addEventListener('click', () => {
+        if (window.Telegram?.WebApp?.close) {
+          window.Telegram.WebApp.close();
+        } else {
+          window.history.replaceState({}, '', window.location.pathname);
+          bar.remove();
+          document.body.classList.remove('tg-mini-app');
+        }
+      });
+    }
+  }
+
+  let pendingDeepToolSlug = null;
+  if (deepTool) {
+    const matched = findToolBySlugOrId(deepTool);
+    if (matched) {
+      setCurrentView('tool-detail', {
+        toolId: matched.id,
+        mint: deepMint || undefined,
+      });
+    } else {
+      pendingDeepToolSlug = deepTool;
+    }
+  } else if (deepView && TAB_VIEWS.includes(deepView)) {
+    setCurrentView(deepView);
+  }
+
   // Initial render once custom elements are defined (or immediately with fallback)
   syncGlobalHeader();
-  renderCurrentView();
+  renderCurrentView({
+    resetFromRoute: Boolean(deepTool),
+    mint: deepMint || undefined,
+  });
 
   // Probe live Cloudflare Worker health & hydrate KV-stored custom plugins on startup
   probeWorkerHealth().then(async (health) => {
@@ -280,6 +352,17 @@ function bootstrap() {
         const res = await fetchRemotePlugins();
         if (res?.plugins) {
           const changed = mergeRemotePlugins(res.plugins);
+          if (pendingDeepToolSlug) {
+            const matchedCustom = findToolBySlugOrId(pendingDeepToolSlug);
+            pendingDeepToolSlug = null;
+            if (matchedCustom) {
+              navigate('tool-detail', {
+                toolId: matchedCustom.id,
+                mint: deepMint || undefined,
+              });
+              return;
+            }
+          }
           if (changed && ['explore', 'dashboard', 'home'].includes(getState().currentView)) {
             renderCurrentView();
           }

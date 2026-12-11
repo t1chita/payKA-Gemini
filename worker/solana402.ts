@@ -22,6 +22,8 @@ export interface WorkerEnv {
   PAYKA_TREASURY_WALLET?: string;
   ALLOW_DEMO_SIGNATURE?: string;
   PUBLIC_BASE_URL?: string;
+  TELEGRAM_BOT_TOKEN?: string;
+  TELEGRAM_WEBHOOK_SECRET?: string;
   PAYKA_TOOLS?: KVNamespace;
   ASSETS?: Fetcher;
 }

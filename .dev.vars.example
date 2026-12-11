@@ -12,3 +12,9 @@ PAYKA_TREASURY_WALLET=7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU
 # Production wrangler.toml sets ALLOW_DEMO_SIGNATURE="false" (strict fail-closed Solana USDC).
 # Keep "true" ONLY inside local .dev.vars when testing locally without funded Mainnet USDC.
 ALLOW_DEMO_SIGNATURE=true
+
+# Telegram Bot (create with @BotFather, then store in Cloudflare Secrets):
+#   npx wrangler secret put TELEGRAM_BOT_TOKEN
+#   npx wrangler secret put TELEGRAM_WEBHOOK_SECRET
+TELEGRAM_BOT_TOKEN=your_botfather_token_here
+TELEGRAM_WEBHOOK_SECRET=your_random_webhook_secret_here

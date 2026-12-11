@@ -16,6 +16,9 @@
  *  - GET/POST /mcp                      -> Live MCP JSON-RPC 2.0 server (dynamically registers KV plugins)
  *  - GET   /actions.json                -> Solana Actions / Blinks discovery rules
  *  - GET/POST /api/actions/:slug        -> Dynamic Solana Blinks (built-in & KV plugins)
+ *  - POST  /api/v1/telegram/webhook     -> Live Telegram Bot webhook (zero-emoji, 14 sketchbook visuals)
+ *  - GET   /api/v1/telegram/status      -> Safe Telegram Bot status endpoint
+ *  - POST  /api/v1/telegram/setup       -> Registers Telegram webhook & bot command menu
  *  - GET   /*                           -> Serves payKA frontend via Workers Static Assets (`env.ASSETS`)
  */
 
@@ -58,6 +61,11 @@ import {
   handleGetAction,
   handlePostAction,
 } from './actions';
+import {
+  handleTelegramWebhook,
+  handleTelegramStatus,
+  handleTelegramSetup,
+} from './telegram';
 
 const DEFAULT_BONK_MINT = 'DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263';
 
@@ -85,7 +93,7 @@ export default {
         return jsonResponse({
           ok: true,
           service: 'payKA Unified x402 Worker',
-          version: '1.2.0',
+          version: '1.3.0',
           origin: url.origin,
           kv_bound: Boolean(env.PAYKA_TOOLS),
           custom_plugins_count: customPlugins.length,
@@ -94,6 +102,7 @@ export default {
           usdc_mint: getExpectedUsdcMint(env),
           custom_solana_rpc_secret: isCustomRpc,
           allow_demo_signature: isDemoSignatureAllowed(env),
+          telegram_bot_configured: Boolean((env.TELEGRAM_BOT_TOKEN || '').trim()),
           strict_split_verification: true,
           max_tx_age_seconds: MAX_TX_AGE_SECONDS,
           replay_protection: Boolean(env.PAYKA_TOOLS)
@@ -111,6 +120,9 @@ export default {
             'GET  /api/v1/new-pool-scout?mint=<SOLANA_MINT> ($0.15 USDC)',
             'GET  /api/v1/dao-treasury?mint=<SOLANA_MINT> ($0.50 USDC)',
             'GET  /api/v1/whale-flow?mint=<SOLANA_MINT> ($0.20 USDC)',
+            'POST /api/v1/telegram/webhook (Telegram Bot webhook)',
+            'GET  /api/v1/telegram/status (Telegram Bot status)',
+            'POST /api/v1/telegram/setup (Register Telegram webhook + commands)',
             'POST /mcp (JSON-RPC 2.0 MCP Server — 6 built-ins + dynamic KV plugins)',
             'GET  /actions.json & GET/POST /api/actions/:slug (Solana Blinks)',
           ],
@@ -182,6 +194,17 @@ export default {
       // 4. Live MCP JSON-RPC 2.0 Server (with dynamic KV plugins)
       if (path === '/mcp') {
         return await handleMcpRequest(request, env);
+      }
+
+      // 4b. Telegram Bot Webhook, Status & Registration
+      if (path === '/api/v1/telegram/status' && request.method === 'GET') {
+        return handleTelegramStatus(request, env);
+      }
+      if (path === '/api/v1/telegram/webhook' && request.method === 'POST') {
+        return await handleTelegramWebhook(request, env);
+      }
+      if (path === '/api/v1/telegram/setup' && request.method === 'POST') {
+        return await handleTelegramSetup(request, env);
       }
 
       // 5. Dedicated Built-In Live CoinGecko Pro Endpoints (Tools 1–6)

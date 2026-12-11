@@ -161,6 +161,23 @@ curl -s -X POST "$BASE/api/actions/rug-check?mint=$BONK" \
   -d '{"account":"7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU"}' | jq '{type, message}'
 ```
 
+### 6. Telegram Bot & Telegram Mini App (Zero-Emoji, 14 Sketchbook Visuals)
+The unified Cloudflare Worker natively hosts the **payKA Telegram Bot** (`worker/telegram.ts`), 14 design-system-aligned sketchbook visual cards (`/assets/tg/*.png`), per-chat Spend-Cap Guardrails in Cloudflare KV, and deep-linked Telegram Mini App checkout (`/?tg=1&tool=<slug>&mint=<mint>`).
+
+- **Webhook Endpoint:** `POST https://payka-api.payka-t1chita.workers.dev/api/v1/telegram/webhook`
+- **Status Endpoint:** `GET https://payka-api.payka-t1chita.workers.dev/api/v1/telegram/status`
+- **Bot Commands:** `/start`, `/tools`, `/check <mint|ticker>`, `/pay <tx_sig>`, `/cap [per_call] [daily]`, `/receipts`, `/sell`, `/help`
+- **Connect your `@BotFather` token in 2 commands:**
+```bash
+# 1. Store your BotFather token and a random webhook secret in Cloudflare Workers Secrets
+npx wrangler secret put TELEGRAM_BOT_TOKEN
+npx wrangler secret put TELEGRAM_WEBHOOK_SECRET
+
+# 2. Register the webhook URL and command menu automatically
+curl -X POST "https://payka-api.payka-t1chita.workers.dev/api/v1/telegram/setup" \
+  -H "X-Telegram-Setup-Secret: <your_webhook_secret>"
+```
+
 ---
 
 ## Security & Privacy Guarantees
