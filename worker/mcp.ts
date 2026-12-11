@@ -1,15 +1,24 @@
 /**
  * payKA — Streamable HTTP / JSON-RPC 2.0 MCP Server Endpoint (`POST /mcp`)
  *
- * Exposes built-in CoinGecko x402 tools (`payka_rug_check`, `payka_why_moved`, `payka_swap_guard`)
+ * Exposes all 6 built-in live CoinGecko Pro x402 tools:
+ *  - `payka_rug_check`      ($0.25 USDC)
+ *  - `payka_why_moved`      ($0.10 USDC)
+ *  - `payka_swap_guard`     ($0.05 USDC)
+ *  - `payka_new_pool_scout` ($0.15 USDC)
+ *  - `payka_dao_treasury`   ($0.50 USDC)
+ *  - `payka_whale_flow`     ($0.20 USDC)
  * PLUS dynamically registers every active KV-stored custom Seller Studio plugin as
- * `payka_plugin_<slug_underscored>`!
+ * `payka_plugin_<slug_underscored>` and forwards its creator's analyst prompt!
  */
 
 import {
   getRugCheckReport,
   getWhyMovedReport,
   getSwapGuardReport,
+  getNewPoolScoutReport,
+  getDaoTreasuryAuditReport,
+  getWhaleFlowReport,
 } from './coingecko';
 import {
   listCustomPlugins,
@@ -94,12 +103,72 @@ const BUILTIN_MCP_TOOLS = [
       required: ['mint'],
     },
   },
+  {
+    name: 'payka_new_pool_scout',
+    description:
+      'Screen freshly launched Solana DEX pools via live CoinGecko /new_pools alongside target token pool age, reserve depth, and authority flags. Price: $0.15 USDC (x402).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        mint: {
+          type: 'string',
+          description: 'Solana SPL token mint address (Base58)',
+        },
+        payment_signature: {
+          type: 'string',
+          description: 'Solana USDC tx signature (or demo_tx_*)',
+        },
+      },
+      required: ['mint'],
+    },
+  },
+  {
+    name: 'payka_dao_treasury',
+    description:
+      'Deep Squads DAO treasury & liquidity stress audit combining CoinGecko /coins/{id} market depth, FDV/mcap ratio, 7-day realized OHLCV volatility, and modeled exit slippage. Price: $0.50 USDC (x402 — triggers $0.25 spend-cap guardrails).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        mint: {
+          type: 'string',
+          description: 'Solana SPL token mint address (Base58)',
+        },
+        payment_signature: {
+          type: 'string',
+          description: 'Solana USDC tx signature (or demo_tx_*)',
+        },
+      },
+      required: ['mint'],
+    },
+  },
+  {
+    name: 'payka_whale_flow',
+    description:
+      'Aggregate live >$1,000 Solana DEX whale swaps (buy vs sell USD flow, unique wallets, largest live trade) and ranked Top 10 holder balances via CoinGecko Analyst API. Price: $0.20 USDC (x402).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        mint: {
+          type: 'string',
+          description: 'Solana SPL token mint address (Base58)',
+        },
+        payment_signature: {
+          type: 'string',
+          description: 'Solana USDC tx signature (or demo_tx_*)',
+        },
+      },
+      required: ['mint'],
+    },
+  },
 ];
 
 const BUILTIN_PRICES: Record<string, number> = {
   payka_rug_check: 0.25,
   payka_why_moved: 0.1,
   payka_swap_guard: 0.05,
+  payka_new_pool_scout: 0.15,
+  payka_dao_treasury: 0.5,
+  payka_whale_flow: 0.2,
 };
 
 function customPluginToMcpTool(plugin: PaykaPluginRecord) {
@@ -150,9 +219,10 @@ export async function handleMcpRequest(request: Request, env: WorkerEnv): Promis
   if (request.method === 'GET') {
     return jsonResponse({
       name: 'payka-mcp-server',
-      version: '1.0.0',
+      version: '1.2.0',
       protocol: 'MCP Streamable HTTP (JSON-RPC 2.0)',
       payment_protocol: 'x402 (Solana USDC, 95% non-custodial seller split)',
+      builtin_tools_count: BUILTIN_MCP_TOOLS.length,
       dynamic_kv_plugins: customPlugins.length,
       tools: allTools.map((t) => ({ name: t.name })),
       usage: 'POST JSON-RPC 2.0 requests (initialize, tools/list, tools/call) to /mcp',
@@ -179,7 +249,7 @@ export async function handleMcpRequest(request: Request, env: WorkerEnv): Promis
         },
         serverInfo: {
           name: 'payka-x402-coingecko',
-          version: '1.0.0',
+          version: '1.2.0',
         },
       });
 
@@ -261,15 +331,36 @@ export async function handleMcpRequest(request: Request, env: WorkerEnv): Promis
           report = await getRugCheckReport(mint, env);
         } else if (toolName === 'payka_why_moved') {
           report = await getWhyMovedReport(mint, env);
-        } else {
+        } else if (toolName === 'payka_swap_guard') {
           const quotePrice = args.quote_price !== undefined ? Number(args.quote_price) : null;
           report = await getSwapGuardReport(mint, quotePrice, env);
+        } else if (toolName === 'payka_new_pool_scout') {
+          report = await getNewPoolScoutReport(mint, env);
+        } else if (toolName === 'payka_dao_treasury') {
+          report = await getDaoTreasuryAuditReport(mint, env);
+        } else if (toolName === 'payka_whale_flow') {
+          report = await getWhaleFlowReport(mint, env);
+        } else {
+          return rpcError(rpc.id, -32602, `Unhandled MCP tool "${toolName}".`);
         }
 
-        const payload = {
+        const payload: Record<string, unknown> = {
           payment_receipt: verification.receipt,
           report,
         };
+
+        if (matchedPlugin) {
+          payload.seller_plugin = {
+            slug: matchedPlugin.slug,
+            title: matchedPlugin.title,
+            category: matchedPlugin.category,
+            seller_wallet: matchedPlugin.payoutWallet,
+            coingecko_feeds: matchedPlugin.coingeckoFeeds,
+          };
+          payload.seller_analyst_prompt = matchedPlugin.prompt;
+          payload.grounding_instruction =
+            'Synthesize your answer using ONLY the verified CoinGecko metrics and source_endpoint citations in `report`, applying `seller_analyst_prompt` without inventing numbers.';
+        }
 
         return rpcResult(rpc.id, {
           content: [

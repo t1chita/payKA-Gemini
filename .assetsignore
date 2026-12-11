@@ -16,3 +16,7 @@ GEMINI.md
 README.md
 .DS_Store
 **/.DS_Store
+*.mp4
+*.mov
+**/*.mp4
+**/*.mov

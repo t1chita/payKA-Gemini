@@ -11,3 +11,7 @@ dist/
 
 # macOS
 .DS_Store
+
+# Demo Videos & Local Media
+*.mp4
+*.mov
